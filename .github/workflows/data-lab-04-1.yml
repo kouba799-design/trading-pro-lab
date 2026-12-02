@@ -1,0 +1,418 @@
+name: DATA LAB 04.1 - Extended Parser
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  extended-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Test economic data structure
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import urllib.request
+          import json
+          import re
+          import time
+          import xml.etree.ElementTree as ET
+          from datetime import datetime, timedelta
+          from zoneinfo import ZoneInfo
+          from html.parser import HTMLParser
+          from email.utils import parsedate_to_datetime
+          from urllib.parse import urljoin
+
+          UTC = ZoneInfo("UTC")
+          CZ = ZoneInfo("Europe/Prague")
+          US = ZoneInfo("America/Chicago")
+
+          now = datetime.now(UTC)
+          today = now.astimezone(US).date()
+          start = today - timedelta(days=7)
+          end = today + timedelta(days=30)
+
+          diagnostics = []
+          news = []
+          calendar_candidates = []
+
+          class Parser(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.parts = []
+                  self.hidden = 0
+                  self.links = []
+                  self.rows = []
+                  self.row = None
+                  self.cell = None
+
+              def handle_starttag(self, tag, attrs):
+                  attrs = dict(attrs)
+
+                  if tag in ("script", "style"):
+                      self.hidden += 1
+
+                  if tag == "a" and attrs.get("href"):
+                      self.links.append(attrs["href"])
+
+                  if tag == "tr":
+                      self.row = []
+
+                  if tag in ("td", "th"):
+                      self.cell = []
+
+              def handle_endtag(self, tag):
+                  if tag in ("script", "style"):
+                      self.hidden = max(0, self.hidden - 1)
+
+                  if tag in ("td", "th"):
+                      if self.row is not None and self.cell is not None:
+                          self.row.append(" ".join(self.cell))
+                      self.cell = None
+
+                  if tag == "tr":
+                      if self.row:
+                          self.rows.append(self.row)
+                      self.row = None
+
+              def handle_data(self, data):
+                  value = data.strip()
+
+                  if not self.hidden and value:
+                      self.parts.append(value)
+
+                      if self.cell is not None:
+                          self.cell.append(value)
+
+          def parse_html(data):
+              parser = Parser()
+              parser.feed(data.decode(
+                  "utf-8", errors="replace"
+              ))
+              return parser
+
+          def fetch(url, attempts=2):
+              last_error = None
+
+              for attempt in range(attempts):
+                  try:
+                      request = urllib.request.Request(
+                          url,
+                          headers={
+                              "User-Agent": "TRADING-PRO-DataLab/2.7",
+                              "Accept": "*/*"
+                          }
+                      )
+
+                      with urllib.request.urlopen(
+                          request, timeout=12
+                      ) as response:
+                          data = response.read(5000001)
+                          status = response.status
+
+                      if len(data) > 5000000:
+                          raise ValueError("Response too large")
+
+                      return status, data
+
+                  except Exception as error:
+                      last_error = error
+
+                      if getattr(error, "code", None) in (
+                          401, 403, 404, 429
+                      ):
+                          raise
+
+                      if attempt + 1 < attempts:
+                          time.sleep(2)
+
+              raise last_error
+
+          fred_base = (
+              "https://fred.stlouisfed.org/releases/calendar"
+          )
+
+          period = (
+              f"&vs={start.isoformat()}"
+              f"&ve={end.isoformat()}"
+              "&view=month"
+          )
+
+          sources = [
+              (
+                  "FRED_CPI",
+                  fred_base + "?rid=10" + period,
+                  "Consumer Price Index",
+                  "Spotřebitelská inflace CPI"
+              ),
+              (
+                  "FRED_NFP",
+                  fred_base + "?rid=50" + period,
+                  "Employment Situation",
+                  "Zaměstnanost v USA NFP"
+              ),
+              (
+                  "FRED_PPI",
+                  fred_base + "?rid=46" + period,
+                  "Producer Price Index",
+                  "Index cen výrobců PPI"
+              ),
+              (
+                  "FED_FOMC",
+                  "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm",
+                  "FOMC Meetings",
+                  "Zasedání americké centrální banky"
+              ),
+              (
+                  "BEA",
+                  "https://www.bea.gov/news/schedule",
+                  "Release Schedule",
+                  "HDP a inflace PCE"
+              ),
+              (
+                  "EIA",
+                  "https://www.eia.gov/petroleum/supply/weekly/schedule.php",
+                  "Release time",
+                  "Zásoby ropy"
+              )
+          ]
+
+          for source, url, marker, title in sources:
+              result = {
+                  "source": source,
+                  "url": url,
+                  "titleCs": title
+              }
+
+              started = time.monotonic()
+
+              try:
+                  status, data = fetch(url)
+                  page = parse_html(data)
+                  text = " ".join(page.parts)
+
+                  result["http"] = status
+                  result["bytes"] = len(data)
+                  result["markerFound"] = (
+                      marker.lower() in text.lower()
+                  )
+
+                  result["tableRows"] = len(page.rows)
+                  result["rowSamples"] = page.rows[:20]
+
+                  matches = list(re.finditer(
+                      re.escape(marker),
+                      text,
+                      re.IGNORECASE
+                  ))
+
+                  result["samples"] = [
+                      text[
+                          max(0, m.start() - 150):
+                          min(len(text), m.end() + 200)
+                      ]
+                      for m in matches[:5]
+                  ]
+
+                  for row in page.rows:
+                      joined = " ".join(row)
+
+                      if (
+                          marker.lower() in joined.lower()
+                          and re.search(r"\d", joined)
+                      ):
+                          calendar_candidates.append({
+                              "source": source,
+                              "titleCs": title,
+                              "rawRow": row,
+                              "verified": False
+                          })
+
+                  result["status"] = (
+                      "CONTENT_FOUND_UNVERIFIED"
+                      if result["markerFound"]
+                      else "MARKER_MISSING"
+                  )
+
+              except Exception as error:
+                  result["status"] = "UNVERIFIED"
+                  result["error"] = str(error)
+
+              result["ms"] = round(
+                  (time.monotonic() - started) * 1000
+              )
+
+              diagnostics.append(result)
+
+          bea_page = (
+              "https://www.bea.gov/news/schedule/icalendar"
+          )
+
+          bea_result = {
+              "source": "BEA_MACHINE_READABLE"
+          }
+
+          try:
+              status, data = fetch(bea_page)
+              page = parse_html(data)
+
+              links = list(dict.fromkeys(
+                  urljoin(bea_page, link)
+                  for link in page.links
+                  if "json" in link.lower()
+                  or ".ics" in link.lower()
+              ))
+
+              bea_result["http"] = status
+              bea_result["candidateLinks"] = links[:10]
+
+              bea_result["status"] = (
+                  "LINKS_FOUND_UNVERIFIED"
+                  if links else "LINKS_NOT_FOUND"
+              )
+
+          except Exception as error:
+              bea_result["status"] = "UNVERIFIED"
+              bea_result["error"] = str(error)
+
+          diagnostics.append(bea_result)
+
+          rss_url = (
+              "https://www.federalreserve.gov/"
+              "feeds/press_monetary.xml"
+          )
+
+          rss_result = {
+              "source": "FED_RSS",
+              "url": rss_url
+          }
+
+          def classify_title(title):
+              value = title.lower()
+
+              if "discount rate meetings" in value:
+                  return "Zápis z jednání o diskontních sazbách"
+
+              if "minutes of the federal open market" in value:
+                  return "Zápis ze zasedání FOMC"
+
+              if "schedule" in value and "committee" in value:
+                  return "Harmonogram zasedání FOMC"
+
+              if "issues fomc statement" in value:
+                  return "Prohlášení americké centrální banky"
+
+              if "economic projections" in value:
+                  return "Ekonomické projekce Fedu"
+
+              return None
+
+          try:
+              status, data = fetch(rss_url)
+              root = ET.fromstring(data)
+
+              if root.tag != "rss":
+                  raise ValueError("Unexpected RSS format")
+
+              items = root.findall("./channel/item")
+
+              for item in items[:10]:
+                  title = item.findtext("title", "")
+                  link = item.findtext("link", "")
+                  published = item.findtext("pubDate", "")
+
+                  stamp_utc = None
+                  stamp_cz = None
+
+                  try:
+                      stamp = parsedate_to_datetime(published)
+
+                      if stamp.tzinfo is not None:
+                          stamp_utc = stamp.astimezone(
+                              UTC
+                          ).isoformat()
+
+                          stamp_cz = stamp.astimezone(
+                              CZ
+                          ).isoformat()
+
+                  except Exception:
+                      pass
+
+                  category = classify_title(title)
+
+                  news.append({
+                      "source": "FED",
+                      "titleOriginal": title,
+                      "categoryCs": category,
+                      "publishedUtc": stamp_utc,
+                      "publishedPrague": stamp_cz,
+                      "url": link,
+                      "translationStatus": "NOT_TRANSLATED"
+                  })
+
+              rss_result["http"] = status
+              rss_result["items"] = len(items)
+              rss_result["status"] = (
+                  "RSS_PARSED" if news else "RSS_EMPTY"
+              )
+
+          except Exception as error:
+              rss_result["status"] = "UNVERIFIED"
+              rss_result["error"] = str(error)
+
+          diagnostics.append(rss_result)
+
+          output = {
+              "version": "2.7",
+              "lab": "04.1",
+              "mode": "DIAGNOSTIC_ONLY",
+              "generatedAt": now.isoformat(),
+              "dateFrom": start.isoformat(),
+              "dateTo": end.isoformat(),
+              "calendarVerified": False,
+              "newsLockReady": False,
+              "calendarCandidates": calendar_candidates,
+              "news": news,
+              "diagnostics": diagnostics
+          }
+
+          print("===== DATA LAB 04.1 RESULTS =====")
+          print(json.dumps(
+              output,
+              indent=2,
+              ensure_ascii=False
+          ))
+
+          print("===== SUMMARY =====")
+
+          for result in diagnostics:
+              print(
+                  result["source"],
+                  result["status"],
+                  result.get("error", "")
+              )
+
+          print(
+              "Calendar candidates:",
+              len(calendar_candidates)
+          )
+
+          print("RSS news parsed:", len(news))
+
+          print(
+              "Czech news categories:",
+              sum(
+                  item["categoryCs"] is not None
+                  for item in news
+              )
+          )
+
+          print("Verified calendar events: 0")
+          print("Calendar verification: PENDING")
+          print("NEWS LOCK: NOT READY")
+          PY
