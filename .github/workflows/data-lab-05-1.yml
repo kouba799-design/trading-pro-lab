@@ -1,0 +1,37 @@
+name: DATA LAB 05.1 - Scheduler Test
+"on":
+  workflow_dispatch:
+  schedule:
+    - cron: "*/5 * * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  scheduler-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+
+    steps:
+      - name: Check scheduler
+        shell: bash
+        run: |
+          echo "===== SCHEDULER TEST ====="
+          echo "Trigger: $GITHUB_EVENT_NAME"
+          echo "Branch: $GITHUB_REF"
+          echo "Run ID: $GITHUB_RUN_ID"
+
+          echo "UTC time:"
+          date -u
+
+          echo "Prague time:"
+          TZ=Europe/Prague date
+
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+            echo "AUTOMATIC SCHEDULER: PASS"
+          else
+            echo "MANUAL TRIGGER: PASS"
+            echo "AUTOMATIC SCHEDULER: NOT TESTED"
+          fi
+
+          echo "===== TEST COMPLETE ====="
