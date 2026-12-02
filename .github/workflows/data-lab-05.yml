@@ -1,0 +1,139 @@
+name: DATA LAB 05 - Automatic Data Update
+"on":
+  workflow_dispatch:
+  schedule:
+    - cron: "7,37 * * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trading-pro-data-update
+  cancel-in-progress: false
+
+jobs:
+  update-data:
+    uses: ./.github/workflows/data-lab-04-5.yml
+
+  validate-data:
+    needs: update-data
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Download diagnostic files
+        uses: actions/download-artifact@v4
+        with:
+          name: trading-pro-master-data
+          path: data
+
+      - name: Validate automatic update
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          now = datetime.now(timezone.utc)
+
+          calendar = json.loads(
+              Path("data/calendar.json").read_text()
+          )
+
+          news = json.loads(
+              Path("data/news.json").read_text()
+          )
+
+          expected = {
+              "CPI", "NFP", "PPI", "GDP",
+              "PCE", "TRADE", "FED_FOMC", "EIA"
+          }
+
+          diagnostics = calendar["diagnostics"]
+
+          successful = {
+              d["source"] for d in diagnostics
+              if d["status"] == "CANDIDATES_FOUND"
+          }
+
+          missing = sorted(expected - successful)
+
+          generated = datetime.fromisoformat(
+              calendar["generatedAt"]
+          )
+
+          age = (now - generated).total_seconds()
+
+          events = calendar["events"]
+          articles = news["articles"]
+
+          fresh = 0 <= age <= 1800
+
+          news_ok = (
+              news["diagnostics"]["status"]
+              == "CANDIDATES_FOUND"
+          )
+
+          assert calendar["calendarVerified"] is False
+          assert calendar["newsLockReady"] is False
+
+          keys = [
+              (e["source"], e["code"], e["date"])
+              for e in events
+          ]
+
+          assert len(keys) == len(set(keys))
+
+          complete = (
+              not missing
+              and fresh
+              and news_ok
+              and bool(events)
+              and bool(articles)
+          )
+
+          status = (
+              "DIAGNOSTIC_OK"
+              if complete
+              else "DEGRADED"
+          )
+
+          result = {
+              "version": "2.7",
+              "lab": "05",
+              "checkedAt": now.isoformat(),
+              "status": status,
+              "calendarCategories": len(successful),
+              "expectedCategories": len(expected),
+              "missingCategories": missing,
+              "calendarEvents": len(events),
+              "newsArticles": len(articles),
+              "dataAgeSeconds": round(age, 2),
+              "fresh": fresh,
+              "newsAvailable": news_ok,
+              "calendarVerified": False,
+              "newsLockReady": False
+          }
+
+          Path("data/status.json").write_text(
+              json.dumps(
+                  result,
+                  indent=2,
+                  ensure_ascii=False
+              )
+          )
+
+          print("===== DATA LAB 05 RESULTS =====")
+          print(json.dumps(result, indent=2))
+          print("UPDATE STATUS:", status)
+          print("NEWS LOCK: NOT READY")
+          PY
+
+      - name: Save automatic update
+        uses: actions/upload-artifact@v4
+        with:
+          name: trading-pro-auto-update
+          path: data/
+          retention-days: 7
+          if-no-files-found: error
