@@ -1,0 +1,204 @@
+name: DATA LAB 06.2 - Failure and Recovery
+"on":
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  recovery-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Restore real snapshot
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p backup
+          gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/actions/artifacts?name=trading-pro-last-good&per_page=100" \
+            > artifacts.json
+          ID=$(jq -s -r \
+            '[.[].artifacts[] | select(.expired == false)] |
+            sort_by(.created_at) | last | .id // empty' \
+            artifacts.json)
+          test -n "$ID"
+          gh api \
+            "repos/$GITHUB_REPOSITORY/actions/artifacts/$ID/zip" \
+            > backup.zip
+          unzip -o backup.zip -d backup
+          echo "REAL SNAPSHOT RESTORED"
+
+      - name: Test failure and recovery
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          from copy import deepcopy
+          from pathlib import Path
+          from datetime import datetime, timedelta, timezone
+
+          now = datetime.now(timezone.utc)
+          limit = 3600
+          required = {
+              "CPI","NFP","PPI","GDP","PCE",
+              "TRADE","FED_FOMC","EIA"
+          }
+
+          original = {
+              k: json.loads(
+                  Path("backup",k+".json").read_text()
+              )
+              for k in ("calendar","news")
+          }
+
+          def stamp(value):
+              t = datetime.fromisoformat(value)
+              if t.utcoffset() is None:
+                  raise ValueError("Timezone missing")
+              return t
+
+          def age(data):
+              return max(
+                  (now-stamp(data[k]["generatedAt"])).total_seconds()
+                  for k in ("calendar","news")
+              )
+
+          def valid(data):
+              try:
+                  c,n = data["calendar"],data["news"]
+                  found = {
+                      d["source"] for d in c["diagnostics"]
+                      if d["status"]=="CANDIDATES_FOUND"
+                  }
+                  keys = [
+                      (e["source"],e["code"],e["date"])
+                      for e in c["events"]
+                  ]
+                  return (
+                      required.issubset(found)
+                      and bool(keys)
+                      and len(keys)==len(set(keys))
+                      and bool(n["articles"])
+                      and n["diagnostics"]["status"]=="CANDIDATES_FOUND"
+                      and all(stamp(data[k]["generatedAt"])<=now
+                          for k in ("calendar","news"))
+                      and c["calendarVerified"] is False
+                      and c["newsLockReady"] is False
+                  )
+              except Exception:
+                  return False
+
+          def evaluate(new,cache,previous="NONE"):
+              accept = valid(new) and age(new)<=limit
+
+              if accept and valid(cache):
+                  accept = all(
+                      stamp(new[k]["generatedAt"]) >=
+                      stamp(cache[k]["generatedAt"])
+                      for k in ("calendar","news")
+                  )
+
+              if accept:
+                  status = "RECOVERED" if previous in (
+                      "DEGRADED","STALE","UNAVAILABLE"
+                  ) else "FRESH"
+                  return status,"NEW",deepcopy(new),True
+
+              if valid(cache):
+                  status = "STALE" if age(cache)>limit else "DEGRADED"
+                  return status,"CACHE",deepcopy(cache),False
+
+              return "UNAVAILABLE","NONE",None,False
+
+          assert valid(original), "Invalid real snapshot"
+
+          good = deepcopy(original)
+          old = deepcopy(original)
+
+          for k in ("calendar","news"):
+              good[k]["generatedAt"] = now.isoformat()
+              old[k]["generatedAt"] = (
+                  now-timedelta(hours=2)
+              ).isoformat()
+
+          failed = deepcopy(good)
+          failed["calendar"]["diagnostics"][0]["status"] = "UNVERIFIED"
+
+          empty = deepcopy(good)
+          empty["calendar"]["events"] = []
+
+          duplicate = deepcopy(good)
+          duplicate["calendar"]["events"].append(
+              duplicate["calendar"]["events"][0]
+          )
+
+          future = deepcopy(good)
+          future["calendar"]["generatedAt"] = (
+              now+timedelta(hours=1)
+          ).isoformat()
+
+          results = []
+
+          def check(name,new,cache,expected,origin,
+                    replace,previous="NONE"):
+              state,source,data,write = evaluate(
+                  new,cache,previous
+              )
+              assert state==expected,name
+              assert source==origin,name
+              assert write==replace,name
+
+              if source=="CACHE":
+                  assert data==cache,name
+              if source=="NEW":
+                  assert data==new,name
+              if source=="NONE":
+                  assert data is None,name
+
+              results.append({
+                  "test":name,
+                  "status":state,
+                  "origin":source,
+                  "replaceCache":write,
+                  "result":"PASS"
+              })
+              print(name,state,source,"PASS")
+
+          check("T01",good,None,"FRESH","NEW",True)
+          check("T02",failed,good,"DEGRADED","CACHE",False)
+          check("T03",None,good,"DEGRADED","CACHE",False)
+          check("T04",empty,good,"DEGRADED","CACHE",False)
+          check("T05",None,old,"STALE","CACHE",False)
+          check("T06",None,None,"UNAVAILABLE","NONE",False)
+          check("T07",good,old,"RECOVERED","NEW",True,"STALE")
+          check("T08",duplicate,good,"DEGRADED","CACHE",False)
+          check("T09",future,good,"DEGRADED","CACHE",False)
+          check("T10",old,good,"DEGRADED","CACHE",False)
+          check("T11","INVALID",good,"DEGRADED","CACHE",False)
+          check("T12",good,None,"RECOVERED","NEW",True,"UNAVAILABLE")
+
+          assert original == {
+              k: json.loads(Path("backup",k+".json").read_text())
+              for k in ("calendar","news")
+          }
+
+          output = {
+              "lab":"06.2",
+              "mode":"SIMULATION",
+              "realSnapshotLoaded":True,
+              "originalSnapshotPreserved":True,
+              "calendarEvents":len(original["calendar"]["events"]),
+              "newsArticles":len(original["news"]["articles"]),
+              "tests":results,
+              "passed":len(results),
+              "calendarVerified":False,
+              "newsLockReady":False
+          }
+
+          print("===== DATA LAB 06.2 RESULTS =====")
+          print(json.dumps(output,indent=2))
+          print("SELF TESTS: 12/12 PASS")
+          print("ORIGINAL SNAPSHOT: PRESERVED")
+          print("NEWS LOCK: NOT READY")
+          print("RECOVERY TEST: COMPLETE")
+          PY
