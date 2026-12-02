@@ -1,0 +1,332 @@
+name: DATA LAB 04.4 - FOMC and EIA Calendar
+"on":
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  calendar-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Normalize FOMC and EIA events
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, re, time
+          from datetime import datetime, timedelta, date
+          from zoneinfo import ZoneInfo
+          from urllib.request import Request, urlopen
+          from html.parser import HTMLParser
+          from concurrent.futures import ThreadPoolExecutor
+
+          UTC = ZoneInfo("UTC")
+          CZ = ZoneInfo("Europe/Prague")
+          ET = ZoneInfo("America/New_York")
+          now = datetime.now(UTC)
+          start = now.astimezone(ET).date() - timedelta(days=7)
+          end = start + timedelta(days=37)
+
+          FED = "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+          EIA = "https://www.eia.gov/petroleum/supply/weekly/schedule.php"
+
+          class Parser(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.parts, self.rows = [], []
+                  self.row = self.cell = None
+                  self.hidden = 0
+
+              def handle_starttag(self, tag, attrs):
+                  if tag in ("script", "style"):
+                      self.hidden += 1
+                  if tag == "tr":
+                      self.row = []
+                  if tag in ("td", "th"):
+                      self.cell = []
+
+              def handle_data(self, value):
+                  if self.hidden or not value.strip():
+                      return
+                  self.parts.append(value.strip())
+                  if self.cell is not None:
+                      self.cell.append(value.strip())
+
+              def handle_endtag(self, tag):
+                  if tag in ("script", "style"):
+                      self.hidden = max(0, self.hidden - 1)
+                  if tag in ("td", "th"):
+                      if self.row is not None and self.cell is not None:
+                          self.row.append(" ".join(self.cell))
+                      self.cell = None
+                  if tag == "tr":
+                      if self.row:
+                          self.rows.append(self.row)
+                      self.row = None
+
+          def fetch(url):
+              for attempt in range(2):
+                  try:
+                      req = Request(url, headers={
+                          "User-Agent": "TRADING-PRO-DataLab/2.7",
+                          "Accept": "*/*"
+                      })
+                      with urlopen(req, timeout=15) as response:
+                          raw = response.read(5000001)
+                      if len(raw) > 5000000:
+                          raise ValueError("Response too large")
+                      return raw.decode("utf-8")
+                  except Exception as error:
+                      if attempt or getattr(error, "code", None) in (401,403,404,429):
+                          raise
+                      time.sleep(2)
+
+          def parse(raw):
+              p = Parser()
+              p.feed(raw)
+              return p, " ".join(" ".join(p.parts).split())
+
+          def make_event(code, title, source, day, stamp, url, basis):
+              utc = stamp.astimezone(UTC) if stamp else None
+              return dict(
+                  code=code,
+                  titleCs=title,
+                  source=source,
+                  date=day.isoformat(),
+                  scheduledUtc=utc.isoformat() if utc else None,
+                  scheduledPrague=utc.astimezone(CZ).isoformat() if utc else None,
+                  timeBasis=basis,
+                  status="CANDIDATE",
+                  verified=False,
+                  lockPreviewStart=None,
+                  lockPreviewEnd=None,
+                  url=url
+              )
+
+          def fomc(raw):
+              p, text = parse(raw)
+              months = "January February March April May June July August September October November December".split()
+              sections = list(re.finditer(r"\b(20\d{2}) FOMC Meetings\b", text))
+              if not sections:
+                  raise ValueError("Meeting sections missing")
+
+              events = []
+              for i, section in enumerate(sections):
+                  year = int(section.group(1))
+                  if year not in range(start.year, end.year + 1):
+                      continue
+                  stop = sections[i+1].start() if i+1 < len(sections) else len(text)
+                  body = text[section.end():stop]
+                  pattern = r"(" + "|".join(months) + r")(?:/(" + "|".join(months) + r"))?\s+(\d{1,2})\s*[-–—]\s*(\d{1,2})"
+                  for m in re.finditer(pattern, body):
+                      first = int(m.group(3))
+                      last = int(m.group(4))
+                      month = months.index(m.group(2) or m.group(1)) + 1
+                      if not m.group(2) and last != first + 1:
+                          continue
+                      try:
+                          day = date(year, month, last)
+                      except ValueError:
+                          continue
+                      if start <= day <= end:
+                          events.append(make_event(
+                              "FOMC", "Zasedani Fedu - posledni den",
+                              "FED", day, None, FED,
+                              "EXACT_RELEASE_TIME_UNVERIFIED"
+                          ))
+              return events
+
+          def eia(raw):
+              p, text = parse(raw)
+              required = [
+                  "10:30 a.m.",
+                  "eastern time",
+                  "Wednesday",
+                  "following exceptions"
+              ]
+              if not all(s.lower() in text.lower() for s in required):
+                  raise ValueError("Standard schedule missing")
+
+              overrides = {}
+              header = False
+              count = 0
+
+              for row in p.rows:
+                  joined = " ".join(row).lower()
+                  if "alternate release date" in joined and "release time" in joined:
+                      header = True
+                      continue
+
+                  if not header or len(row) != 5:
+                      continue
+
+                  week = datetime.strptime(row[0], "%B %d, %Y").date()
+                  release = datetime.strptime(row[1], "%B %d, %Y").date()
+                  clock = datetime.strptime(
+                      row[3].replace(".", "").upper(),
+                      "%I:%M %p"
+                  ).time()
+
+                  if week.weekday() != 4:
+                      raise ValueError("Unexpected reporting week")
+                  if release.strftime("%A") != row[2]:
+                      raise ValueError("Release weekday mismatch")
+
+                  normal = week + timedelta(days=5)
+                  stamp = datetime.combine(release, clock, ET)
+
+                  if normal in overrides and overrides[normal] != stamp:
+                      raise ValueError("Conflicting holiday dates")
+
+                  overrides[normal] = stamp
+                  count += 1
+
+              if not header or not count:
+                  raise ValueError("Holiday schedule missing")
+
+              events = []
+              day = start - timedelta(days=7)
+
+              while day <= end + timedelta(days=7):
+                  if day.weekday() == 2:
+                      if day in overrides:
+                          stamp = overrides[day]
+                          basis = "EIA_HOLIDAY_EXCEPTION"
+                      else:
+                          stamp = datetime(day.year,day.month,day.day,10,30,tzinfo=ET)
+                          basis = "EIA_STANDARD_RULE"
+                      if start <= stamp.date() <= end:
+                          events.append(make_event(
+                              "EIA_WPSR", "Tydenni zasoby ropy USA",
+                              "EIA", stamp.date(), stamp, EIA, basis
+                          ))
+                  day += timedelta(days=1)
+
+              return events
+
+          def deduplicate(events):
+              unique = {}
+              for event in events:
+                  key = (event["source"], event["code"], event["date"])
+                  if key in unique and unique[key] != event:
+                      raise ValueError("Conflicting event")
+                  unique[key] = event
+              return sorted(unique.values(), key=lambda e: (e["date"], e["scheduledUtc"] or ""))
+
+          def safe_load(source, url, parser, loader=fetch):
+              try:
+                  events = deduplicate(parser(loader(url)))
+                  return events, dict(
+                      source=source,
+                      status="CANDIDATES_FOUND" if events else "EMPTY_UNVERIFIED",
+                      count=len(events)
+                  )
+              except Exception as error:
+                  return [], dict(
+                      source=source,
+                      status="UNVERIFIED",
+                      error=str(error)
+                  )
+
+          def separate(events):
+              past, future, unknown = [], [], []
+              for e in events:
+                  if e["scheduledUtc"]:
+                      stamp = datetime.fromisoformat(e["scheduledUtc"])
+                      (past if stamp <= now else future).append(e)
+                  else:
+                      unknown.append(e)
+              return past, future, unknown
+
+          def test():
+              s = datetime(2026,12,2,10,30,tzinfo=ET)
+              assert s.astimezone(CZ).hour == 16
+
+              s = datetime(2026,3,18,10,30,tzinfo=ET)
+              assert s.astimezone(CZ).hour == 15
+
+              s = datetime(2026,7,15,10,30,tzinfo=ET)
+              assert s.astimezone(CZ).hour == 16
+
+              e = make_event("TEST","Test","TEST",start,None,FED,"UNKNOWN")
+              assert len(deduplicate([e,e])) == 1
+
+              assert e["scheduledUtc"] is None
+              assert e["lockPreviewStart"] is None
+              assert e["verified"] is False
+
+              def fail(url):
+                  raise TimeoutError("Simulated outage")
+
+              items, result = safe_load("TEST", FED, fomc, fail)
+              assert not items and result["status"] == "UNVERIFIED"
+
+              try:
+                  eia("<html>Invalid schedule</html>")
+              except ValueError:
+                  pass
+              else:
+                  raise AssertionError("Invalid EIA accepted")
+
+              try:
+                  fomc("<html>Invalid calendar</html>")
+              except ValueError:
+                  pass
+              else:
+                  raise AssertionError("Invalid FOMC accepted")
+
+              print("SELF TESTS: 8/8 PASS")
+
+          def main():
+              test()
+
+              specs = [
+                  ("FED_FOMC", FED, fomc),
+                  ("EIA", EIA, eia)
+              ]
+
+              events, diagnostics = [], []
+
+              with ThreadPoolExecutor(max_workers=2) as pool:
+                  for items, result in pool.map(
+                      lambda spec: safe_load(*spec), specs
+                  ):
+                      events.extend(items)
+                      diagnostics.append(result)
+
+              events = deduplicate(events)
+              past, future, unknown = separate(events)
+
+              output = dict(
+                  version="2.7",
+                  lab="04.4",
+                  mode="DIAGNOSTIC_ONLY",
+                  generatedAt=now.isoformat(),
+                  calendarVerified=False,
+                  newsLockReady=False,
+                  coverage="UNVERIFIED",
+                  dateFrom=start.isoformat(),
+                  dateTo=end.isoformat(),
+                  events=events,
+                  historical=past,
+                  upcoming=future,
+                  timeUnverified=unknown,
+                  diagnostics=diagnostics
+              )
+
+              print("===== DATA LAB 04.4 RESULTS =====")
+              print(json.dumps(output,indent=2,ensure_ascii=False))
+              print("===== SUMMARY =====")
+
+              for d in diagnostics:
+                  print(d["source"],d["status"],d.get("count",d.get("error","")))
+
+              print("Normalized candidates:",len(events))
+              print("Historical:",len(past))
+              print("Upcoming:",len(future))
+              print("Time unverified:",len(unknown))
+              print("Verified calendar events: 0")
+              print("NEWS LOCK: NOT READY")
+
+          if __name__ == "__main__":
+              main()
+          PY
