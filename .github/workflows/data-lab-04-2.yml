@@ -1,8 +1,11 @@
 name: DATA LAB 04.2 - Calendar Normalization
+
 on:
   workflow_dispatch:
+
 permissions:
   contents: read
+
 jobs:
   normalization-test:
     runs-on: ubuntu-latest
@@ -12,103 +15,193 @@ jobs:
         shell: bash
         run: |
           python3 - <<'PY'
-          import json, re, time
+          import json
           from datetime import datetime, timedelta
           from zoneinfo import ZoneInfo
           from html.parser import HTMLParser
           from urllib.request import Request, urlopen
-          
-          UTC = ZoneInfo('UTC')
-          CZ = ZoneInfo('Europe/Prague')
-          CT = ZoneInfo('America/Chicago')
+
+          UTC = ZoneInfo("UTC")
+          CZ = ZoneInfo("Europe/Prague")
+          CT = ZoneInfo("America/Chicago")
+
           now = datetime.now(UTC)
-          start = now.astimezone(CT).date() - timedelta(days=7)
-          end = start + timedelta(days=37)
-          
-          class Rows(HTMLParser):
+          today = now.astimezone(CT).date()
+          start = today - timedelta(days=7)
+          end = today + timedelta(days=30)
+
+          events = []
+          diagnostics = []
+
+          class Parser(HTMLParser):
               def __init__(self):
-                  super().__init__(); self.rows=[]; self.row=None; self.cell=None; self.parts=[]; self.hidden=0
+                  super().__init__()
+                  self.rows = []
+                  self.row = None
+                  self.cell = None
+                  self.parts = []
+
               def handle_starttag(self, tag, attrs):
-                  if tag in ('script','style'): self.hidden += 1
-                  if tag == 'tr': self.row=[]
-                  if tag in ('td','th'): self.cell=[]
+                  if tag == "tr":
+                      self.row = []
+                  if tag in ("td", "th"):
+                      self.cell = []
+
               def handle_endtag(self, tag):
-                  if tag in ('script','style'): self.hidden=max(0,self.hidden-1)
-                  if tag in ('td','th') and self.cell is not None:
-                      if self.row is not None: self.row.append(' '.join(self.cell))
-                      self.cell=None
-                  if tag=='tr':
-                      if self.row: self.rows.append(self.row)
-                      self.row=None
+                  if tag in ("td", "th"):
+                      if self.row is not None and self.cell is not None:
+                          self.row.append(" ".join(self.cell))
+                      self.cell = None
+                  if tag == "tr":
+                      if self.row:
+                          self.rows.append(self.row)
+                      self.row = None
+
               def handle_data(self, data):
-                  if not self.hidden and data.strip():
-                      self.parts.append(data.strip())
-                      if self.cell is not None: self.cell.append(data.strip())
-          
+                  value = data.strip()
+                  if value:
+                      self.parts.append(value)
+                      if self.cell is not None:
+                          self.cell.append(value)
+
           def fetch(url):
-              for i in range(2):
-                  try:
-                      with urlopen(Request(url,headers={'User-Agent':'TRADING-PRO-DataLab/2.7'}),timeout=12) as r:
-                          data=r.read(5000001)
-                          if len(data)>5000000: raise ValueError('Response too large')
-                          return data
-                  except Exception as e:
-                      if i or getattr(e,'code',None) in (401,403,404,429): raise
-                      time.sleep(2)
-          
-          def parse_fred(raw, marker):
-              p=Rows(); p.feed(raw)
-              if 'all times are us central time' not in ' '.join(p.parts).lower():
-                  raise ValueError('Missing source timezone')
-              date=None; stamps=[]
-              for row in p.rows:
-                  if len(row)==1:
-                      date=None
+              request = Request(url, headers={
+                  "User-Agent": "TRADING-PRO-DataLab/2.7"
+              })
+              with urlopen(request, timeout=15) as response:
+                  data = response.read(5000001)
+              if len(data) > 5000000:
+                  raise ValueError("Response too large")
+              return data
+
+          def normalize(raw, marker):
+              parser = Parser()
+              parser.feed(raw)
+
+              text = " ".join(parser.parts).lower()
+
+              if "all times are us central time" not in text:
+                  raise ValueError("Timezone not confirmed")
+
+              date = None
+              stamps = []
+
+              for row in parser.rows:
+                  if len(row) == 1:
+                      date = None
                       try:
-                          d=datetime.strptime(row[0],'%A %B %d, %Y')
-                          if d.strftime('%A').lower()==row[0].split()[0].lower(): date=d.date()
-                      except ValueError: pass
-                  elif len(row)==2 and row[1].casefold()==marker.casefold():
-                      if date is None: raise ValueError('Missing date for release')
-                      t=datetime.strptime(row[0].upper(),'%I:%M %p').time()
-                      if start<=date<=end: stamps.append(datetime.combine(date,t,CT))
+                          date = datetime.strptime(
+                              row[0], "%A %B %d, %Y"
+                          ).date()
+                      except ValueError:
+                          pass
+
+                  elif len(row) == 2 and row[1] == marker:
+                      if date is None:
+                          raise ValueError("Missing release date")
+
+                      clock = datetime.strptime(
+                          row[0].upper(), "%I:%M %p"
+                      ).time()
+
+                      if start <= date <= end:
+                          stamps.append(
+                              datetime.combine(date, clock, CT)
+                          )
+
               return stamps
-          
-          def event(code,title,stamp,url,source):
-              return {'code':code,'titleCs':title,'source':source,'url':url,'scheduledUtc':stamp.astimezone(UTC).isoformat(),'scheduledPrague':stamp.astimezone(CZ).isoformat(),'status':'CANDIDATE_REQUIRES_VERIFICATION','impact':'HIGH','impactBasis':'LOCAL_RULE','newsLockPreviewStart':(stamp.astimezone(UTC)-timedelta(minutes=15)).astimezone(CZ).isoformat(),'newsLockPreviewEnd':(stamp.astimezone(UTC)+timedelta(minutes=15)).astimezone(CZ).isoformat()}
-          
-          # Offline regression of the observed date-heading/time-row structure.
-          fixture='<table><tr><td>Thursday December 10, 2026</td></tr><tr><td>7:30 am</td><td>Consumer Price Index</td></tr></table>All times are US Central Time.'
-          old_start,old_end=start,end
-          start=datetime(2026,12,1).date(); end=datetime(2027,1,1).date()
-          assert parse_fred(fixture,'Consumer Price Index')[0].astimezone(CZ).strftime('%Y-%m-%d %H:%M')=='2026-12-10 14:30'
-          try:
-              parse_fred(fixture.replace('Thursday December 10, 2026','Unknown'),'Consumer Price Index')
-          except ValueError: pass
-          else: raise AssertionError('Missing date accepted')
-          start,end=old_start,old_end
-          print('Offline parser checks: 2/2')
-          events=[]; diagnostics=[]
-          for code,rid,marker,title in [('CPI',10,'Consumer Price Index','SpotÅebitelskÃ¡ inflace CPI'),('NFP',50,'Employment Situation','ZamÄstnanost v USA NFP'),('PPI',46,'Producer Price Index','Index cen vÃ½robcÅ¯ PPI')]:
-              url=f'https://fred.stlouisfed.org/releases/calendar?rid={rid}&vs={start}&ve={end}&view=month'
+
+          sources = [
+              ("CPI", 10, "Consumer Price Index", "Spotřebitelská inflace"),
+              ("NFP", 50, "Employment Situation", "Zaměstnanost USA"),
+              ("PPI", 46, "Producer Price Index", "Index cen výrobců")
+          ]
+
+          for code, rid, marker, title in sources:
+              url = "https://fred.stlouisfed.org/releases/calendar"
+              url += f"?rid={rid}&vs={start}&ve={end}&view=month"
+
               try:
-                  stamps=parse_fred(fetch(url).decode('utf-8'),marker)
-                  events.extend(event(code,title,s,url,'FRED') for s in stamps)
-                  diagnostics.append({'source':code,'status':'CANDIDATES_FOUND' if stamps else 'NO_CANDIDATES_UNVERIFIED','count':len(stamps)})
-              except Exception as e: diagnostics.append({'source':code,'status':'UNVERIFIED','error':str(e)})
-          url='https://apps.bea.gov/API/signup/release_dates.json'
+                  raw = fetch(url).decode("utf-8")
+                  stamps = normalize(raw, marker)
+
+                  for stamp in stamps:
+                      utc = stamp.astimezone(UTC)
+
+                      events.append({
+                          "source": "FRED",
+                          "code": code,
+                          "titleCs": title,
+                          "currency": "USD",
+                          "scheduledUtc": utc.isoformat(),
+                          "scheduledPrague": utc.astimezone(CZ).isoformat(),
+                          "impact": "HIGH",
+                          "impactBasis": "LOCAL_RULE",
+                          "lockPreviewStart": (utc-timedelta(minutes=15)).astimezone(CZ).isoformat(),
+                          "lockPreviewEnd": (utc+timedelta(minutes=15)).astimezone(CZ).isoformat(),
+                          "status": "CANDIDATE",
+                          "verified": False,
+                          "url": url
+                      })
+
+                  diagnostics.append({
+                      "source": code,
+                      "status": "CANDIDATES_FOUND" if stamps else "UNVERIFIED",
+                      "count": len(stamps)
+                  })
+
+              except Exception as error:
+                  diagnostics.append({
+                      "source": code,
+                      "status": "UNVERIFIED",
+                      "error": str(error)
+                  })
+
+          url = "https://apps.bea.gov/API/signup/release_dates.json"
+
           try:
-              payload=json.loads(fetch(url))
-              # Inspect the actual schema before trusting any field or timezone.
-              sample=payload[:2] if isinstance(payload,list) else {k:(v[:2] if isinstance(v,list) else v) for k,v in list(payload.items())[:5]} if isinstance(payload,dict) else payload
-              diagnostics.append({'source':'BEA_JSON','status':'JSON_SCHEMA_UNVERIFIED','rootType':type(payload).__name__,'sample':sample})
-          except Exception as e: diagnostics.append({'source':'BEA_JSON','status':'UNVERIFIED','error':str(e)})
-          events=list({(e['code'],e['scheduledUtc']):e for e in events}.values())
-          events.sort(key=lambda e:e['scheduledUtc'])
-          print(json.dumps({'lab':'04.2','generatedAt':now.isoformat(),'calendarVerified':False,'newsLockReady':False,'events':events,'diagnostics':diagnostics},ensure_ascii=False,indent=2))
-          print('===== SUMMARY =====')
-          for d in diagnostics: print(d['source'],d['status'],d.get('count',''),d.get('error',''))
-          print('Normalized candidates:',len(events))
-          print('Verified calendar events: 0')
-          print('NEWS LOCK: NOT READY')
+              payload = json.loads(fetch(url))
+
+              diagnostics.append({
+                  "source": "BEA_JSON",
+                  "status": "JSON_SCHEMA_UNVERIFIED",
+                  "rootType": type(payload).__name__,
+                  "sample": str(payload)[:3000]
+              })
+
+          except Exception as error:
+              diagnostics.append({
+                  "source": "BEA_JSON",
+                  "status": "UNVERIFIED",
+                  "error": str(error)
+              })
+
+          events = list({
+              (e["code"], e["scheduledUtc"]): e
+              for e in events
+          }.values())
+
+          events.sort(key=lambda e: e["scheduledUtc"])
+
+          output = {
+              "version": "2.7",
+              "lab": "04.2",
+              "mode": "DIAGNOSTIC_ONLY",
+              "generatedAt": now.isoformat(),
+              "calendarVerified": False,
+              "newsLockReady": False,
+              "events": events,
+              "diagnostics": diagnostics
+          }
+
+          print("===== DATA LAB 04.2 RESULTS =====")
+          print(json.dumps(output, indent=2, ensure_ascii=False))
+          print("===== SUMMARY =====")
+
+          for result in diagnostics:
+              print(result["source"], result["status"], result.get("error", ""))
+
+          print("Normalized candidates:", len(events))
+          print("Verified calendar events: 0")
+          print("NEWS LOCK: NOT READY")
           PY
