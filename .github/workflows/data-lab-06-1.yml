@@ -1,0 +1,228 @@
+name: DATA LAB 06.1 - Persistent Data Storage
+"on":
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: trading-pro-persistent-storage
+  cancel-in-progress: false
+jobs:
+  collect:
+    uses: ./.github/workflows/data-lab-04-5.yml
+  storage:
+    needs: collect
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Download current data
+        uses: actions/download-artifact@v4
+        with:
+          name: trading-pro-master-data
+          path: incoming
+
+      - name: Restore previous snapshot
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p previous
+          gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/actions/artifacts?name=trading-pro-last-good&per_page=100" \
+            > artifacts.json
+          ID=$(jq -s -r \
+            '[.[].artifacts[] | select(.expired == false)] |
+            sort_by(.created_at) | last | .id // empty' \
+            artifacts.json)
+          if [ -n "$ID" ]; then
+            gh api \
+              "repos/$GITHUB_REPOSITORY/actions/artifacts/$ID/zip" \
+              > previous.zip
+            unzip -o previous.zip -d previous
+            echo "PREVIOUS SNAPSHOT RESTORED"
+          else
+            echo "FIRST RUN - NO PREVIOUS SNAPSHOT"
+          fi
+
+      - name: Validate and protect data
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          from datetime import datetime, timezone
+
+          now = datetime.now(timezone.utc)
+          limit = 3600
+          required = {
+              "CPI","NFP","PPI","GDP","PCE",
+              "TRADE","FED_FOMC","EIA"
+          }
+
+          def read(folder):
+              try:
+                  p = Path(folder)
+                  return {
+                      "calendar": json.loads(
+                          (p/"calendar.json").read_text()
+                      ),
+                      "news": json.loads(
+                          (p/"news.json").read_text()
+                      )
+                  }
+              except Exception:
+                  return None
+
+          def stamp(value):
+              t = datetime.fromisoformat(value)
+              if t.utcoffset() is None:
+                  raise ValueError("Timezone missing")
+              return t
+
+          def age(data):
+              return max(
+                  (now-stamp(data[k]["generatedAt"])).total_seconds()
+                  for k in ("calendar","news")
+              )
+
+          def valid(data):
+              try:
+                  c = data["calendar"]
+                  n = data["news"]
+                  available = {
+                      d["source"] for d in c["diagnostics"]
+                      if d["status"] == "CANDIDATES_FOUND"
+                  }
+                  keys = [
+                      (e["source"],e["code"],e["date"])
+                      for e in c["events"]
+                  ]
+                  times = [
+                      stamp(data[k]["generatedAt"])
+                      for k in ("calendar","news")
+                  ]
+                  return (
+                      required.issubset(available)
+                      and bool(keys)
+                      and len(keys) == len(set(keys))
+                      and bool(n["articles"])
+                      and n["diagnostics"]["status"]
+                          == "CANDIDATES_FOUND"
+                      and all(t <= now for t in times)
+                      and c["calendarVerified"] is False
+                      and c["newsLockReady"] is False
+                  )
+              except Exception:
+                  return False
+
+          incoming = read("incoming")
+          previous = read("previous")
+
+          new_ok = valid(incoming)
+          old_ok = valid(previous)
+
+          accept = new_ok and age(incoming) <= limit
+
+          if accept and old_ok:
+              accept = all(
+                  stamp(incoming[k]["generatedAt"]) >=
+                  stamp(previous[k]["generatedAt"])
+                  for k in ("calendar","news")
+              )
+
+          selected = None
+          origin = "NONE"
+
+          if accept:
+              selected = incoming
+              origin = "NEW"
+              status = "FRESH"
+          elif old_ok:
+              selected = previous
+              origin = "CACHE"
+              status = (
+                  "STALE" if age(previous) > limit
+                  else "DEGRADED"
+              )
+          else:
+              status = "UNAVAILABLE"
+
+          output = Path("protected")
+          output.mkdir(exist_ok=True)
+
+          if selected:
+              for key in ("calendar","news"):
+                  (output/(key+".json")).write_text(
+                      json.dumps(
+                          selected[key],
+                          indent=2,
+                          ensure_ascii=False
+                      ),
+                      encoding="utf-8"
+                  )
+
+          result = {
+              "version": "2.7",
+              "lab": "06.1",
+              "checkedAt": now.isoformat(),
+              "status": status,
+              "origin": origin,
+              "incomingValid": new_ok,
+              "previousValid": old_ok,
+              "previousRestored": previous is not None,
+              "replaceCache": accept,
+              "dataAgeSeconds": (
+                  round(age(selected),2)
+                  if selected else None
+              ),
+              "calendarEvents": (
+                  len(selected["calendar"]["events"])
+                  if selected else 0
+              ),
+              "newsArticles": (
+                  len(selected["news"]["articles"])
+                  if selected else 0
+              ),
+              "calendarVerified": False,
+              "newsLockReady": False
+          }
+
+          (output/"status.json").write_text(
+              json.dumps(result,indent=2),
+              encoding="utf-8"
+          )
+
+          if accept:
+              snapshot = Path("snapshot")
+              snapshot.mkdir(exist_ok=True)
+              for key in ("calendar","news"):
+                  (snapshot/(key+".json")).write_text(
+                      json.dumps(
+                          incoming[key],
+                          ensure_ascii=False
+                      ),
+                      encoding="utf-8"
+                  )
+
+          print("===== DATA LAB 06.1 RESULTS =====")
+          print(json.dumps(result,indent=2))
+          print("STORAGE STATUS:",status)
+          print("DATA ORIGIN:",origin)
+          print("NEWS LOCK: NOT READY")
+          PY
+
+      - name: Save last good snapshot
+        if: ${{ hashFiles('snapshot/calendar.json') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: trading-pro-last-good
+          path: snapshot/
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Save protection results
+        uses: actions/upload-artifact@v4
+        with:
+          name: trading-pro-protected-data
+          path: protected/
+          retention-days: 7
+          if-no-files-found: error
