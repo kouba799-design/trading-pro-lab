@@ -2,7 +2,7 @@ name: DATA LAB 05.1 - Scheduler Test
 "on":
   workflow_dispatch:
   schedule:
-    - cron: "*/5 * * * *"
+        - cron: "3,13,23,33,43,53 * * * *"
 
 permissions:
   contents: read
