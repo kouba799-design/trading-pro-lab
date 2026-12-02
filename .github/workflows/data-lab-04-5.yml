@@ -1,6 +1,7 @@
 name: DATA LAB 04.5 - Master Data Engine
 "on":
   workflow_dispatch:
+  workflow_call:
 permissions:
   contents: read
 jobs:
