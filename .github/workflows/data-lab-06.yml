@@ -1,0 +1,80 @@
+name: DATA LAB 06 - Data Protection
+"on":
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  protection-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Test Data Protection
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          from datetime import datetime, timezone
+
+          now = datetime.now(timezone.utc).timestamp()
+          limit = 3600
+          path = Path("cache.json")
+
+          def valid(data):
+              try:
+                  return (
+                      data["complete"] is True
+                      and bool(data["events"])
+                      and 0 <= now-data["time"]
+                  )
+              except Exception:
+                  return False
+
+          def evaluate(new, previous):
+              try:
+                  cache = json.loads(path.read_text())
+              except Exception:
+                  cache = None
+
+              if valid(new) and now-new["time"] <= limit:
+                  if not valid(cache) or new["time"] >= cache["time"]:
+                      temp = path.with_suffix(".tmp")
+                      temp.write_text(json.dumps(new))
+                      temp.replace(path)
+                      if previous in ("STALE","DEGRADED","UNAVAILABLE"):
+                          return "RECOVERED"
+                      return "FRESH"
+
+              if valid(cache):
+                  if now-cache["time"] > limit:
+                      return "STALE"
+                  return "DEGRADED"
+
+              return "UNAVAILABLE"
+
+          good = dict(time=now,complete=True,events=["TEST"])
+          bad = dict(time=now,complete=False,events=[])
+          old = dict(time=now-7200,complete=True,events=["TEST"])
+
+          def check(name, actual, expected):
+              assert actual == expected, name
+              print(name, actual, "PASS")
+
+          check("T01",evaluate(None,"NONE"),"UNAVAILABLE")
+          check("T02",evaluate(good,"NONE"),"FRESH")
+          check("T03",evaluate(None,"FRESH"),"DEGRADED")
+          check("T04",evaluate(bad,"FRESH"),"DEGRADED")
+          assert json.loads(path.read_text()) == good
+          print("T05 CACHE PRESERVED PASS")
+
+          check("T06",evaluate(old,"FRESH"),"DEGRADED")
+          path.write_text(json.dumps(old))
+          check("T07",evaluate(None,"FRESH"),"STALE")
+          check("T08",evaluate(good,"STALE"),"RECOVERED")
+          path.write_text("INVALID JSON")
+          check("T09",evaluate(None,"FRESH"),"UNAVAILABLE")
+          check("T10",evaluate(good,"UNAVAILABLE"),"RECOVERED")
+
+          print("===== SUMMARY =====")
+          print("SELF TESTS: 10/10 PASS")
+          print("NEWS LOCK: NOT READY")
+          print("DATA PROTECTION: SIMULATION COMPLETE")
+          PY
