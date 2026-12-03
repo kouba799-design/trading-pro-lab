@@ -1,0 +1,150 @@
+name: DATA LAB 07.4 - Calendar Verification Engine
+"on":
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verification:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Calendar Verification Engine
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, re, sys, subprocess
+          from pathlib import Path
+          from datetime import datetime, date, timedelta, timezone
+          from zoneinfo import ZoneInfo
+          from collections import Counter
+          from copy import deepcopy
+          from urllib.parse import urlsplit
+          UTC=timezone.utc; CZ=ZoneInfo('Europe/Prague')
+          MAX_AGE=1800
+          REQUIRED={'CPI','NFP','PPI','GDP','PCE','TRADE','EIA_WPSR','JOLTS','CLAIMS','RETAIL','ADP','ISM_MFG','ISM_SERVICES'}
+          INSTRUMENTS=set('XAUUSD NASDAQ100 SP500 WTI BRENT BTCUSD ETHUSD XRPUSD NVDA TSLA AAPL PLTR'.split())
+          
+          def stamp(s):
+              t=datetime.fromisoformat(s)
+              if t.utcoffset() is None: raise ValueError('Naive timestamp')
+              return t
+          
+          def verify(data,clock,previous=None):
+              errors=[]; gaps=[]; changes=[]; seen=set(); rows=data.get('events',[])
+              def gap(reason,detail=None): gaps.append(dict(reason=reason,detail=detail))
+              if data.get('lab')!='07.3': errors.append('Wrong input lab')
+              try:
+                  age=(clock-stamp(data['generatedAt'])).total_seconds()
+                  if not 0<=age<=MAX_AGE: errors.append('Snapshot stale or future')
+                  impact_age=(clock-stamp(data['impactGeneratedAt'])).total_seconds()
+                  if not 0<=impact_age<=age: errors.append('Invalid impact timestamp')
+              except (ValueError,TypeError,KeyError): age=None; errors.append('Invalid snapshot timestamps')
+              try:
+                  first=date.fromisoformat(data['dateFrom']); last=date.fromisoformat(data['dateTo'])
+                  today=clock.astimezone(CZ).date()
+                  if first!=today-timedelta(days=7) or last!=first+timedelta(days=37): errors.append('Window mismatch')
+              except (ValueError,TypeError,KeyError): first=last=None; errors.append('Invalid window')
+              if not isinstance(rows,list) or not rows: errors.append('Empty or invalid events'); rows=[]
+              for e in rows:
+                  try:
+                      key=(e['code'],e['date']); day=date.fromisoformat(e['date'])
+                      if key in seen: raise ValueError('Duplicate event')
+                      seen.add(key)
+                      if first is None or not first<=day<=last: raise ValueError('Outside window')
+                      if e.get('currency')!='USD' or not e.get('titleCs') or urlsplit(e['url']).scheme!='https': raise ValueError('Invalid event metadata')
+                      if e.get('verified') is not False or e.get('newsLockReady') is not False or e.get('lockPreviewStart') is not None or e.get('lockPreviewEnd') is not None: raise ValueError('Unsafe input flags')
+                      if e.get('scheduledUtc'):
+                          t=stamp(e['scheduledUtc']); local=stamp(e['scheduledPrague'])
+                          if t.utcoffset()!=timedelta(0) or local!=t or local.utcoffset()!=t.astimezone(CZ).utcoffset(): raise ValueError('Timezone mismatch')
+                      else:
+                          if e.get('scheduledPrague'): raise ValueError('Missing UTC')
+                          gap('TIME_UNVERIFIED',key)
+                      ratings=e['impactByInstrument']
+                      if set(ratings)!=INSTRUMENTS or not set(ratings.values())<={'HIGH','MEDIUM','LOW','UNKNOWN'}: raise ValueError('Invalid impact matrix')
+                      if 'UNKNOWN' in ratings.values(): gap('UNKNOWN_IMPACT',key)
+                      if e.get('source')=='MACROSETUP': gap('SECONDARY_SOURCE_ONLY',key)
+                      if e.get('source')=='EIA': gap('HOLIDAY_COVERAGE_NOT_INDEPENDENTLY_VERIFIED',key)
+                  except (ValueError,TypeError,KeyError,AttributeError) as exc: errors.append(str(exc))
+              counts=Counter(k[0] for k in seen)
+              missing=sorted(REQUIRED-set(counts))
+              if missing: gap('MISSING_CATEGORIES',missing)
+              if data.get('mergeIssues'): errors.append('Unified merge conflicts')
+              if data.get('unknownImpactCodes'): gap('UNKNOWN_IMPACT_CODES',data['unknownImpactCodes'])
+              diagnostics=data.get('diagnostics',{})
+              for name in ('master','fed','extended','ism'):
+                  d=diagnostics.get(name,{})
+                  if d.get('status')!='RESULT_RECEIVED' or d.get('windowMismatch'): gap('MODULE_UNAVAILABLE',name)
+                  if d.get('conflicts'): errors.append('Source conflicts: '+name)
+                  for field in ('diagnostics','monthlyDiagnostics','annualDiagnostics'):
+                      for item in d.get(field,[]):
+                          if item.get('status')!='CANDIDATES_FOUND' or item.get('issues'):
+                              gap('SOURCE_COVERAGE_GAP',dict(module=name,source=item.get('code',item.get('source',item.get('url',item.get('year')))),status=item.get('status')))
+              # Compare annual meetings with detailed events in the rolling window.
+              for e in data.get('annualMeetings',[]):
+                  if e.get('code')=='FOMC_MEETING_DATE' and first and first<=date.fromisoformat(e['date'])<=last:
+                      for code in ('FOMC_DECISION','FOMC_PRESS'):
+                          if (code,e['date']) not in seen: gap('FED_DETAIL_MISSING',(code,e['date']))
+              if previous is not None:
+                  # Only compare common date coverage; never claim cancellation from absence.
+                  try:
+                      lo=max(first,date.fromisoformat(previous['dateFrom'])); hi=min(last,date.fromisoformat(previous['dateTo']))
+                      def index(d): return {(e['code'],e['date']):e.get('scheduledUtc') for e in d['events'] if lo<=date.fromisoformat(e['date'])<=hi}
+                      old=index(previous); new=index(data)
+                      for key in sorted(old.keys()|new.keys()):
+                          if key not in old: changes.append(dict(kind='ADDED',key=key))
+                          elif key not in new: changes.append(dict(kind='MISSING_NOT_CANCELLED',key=key))
+                          elif old[key]!=new[key]: changes.append(dict(kind='TIME_CHANGED',key=key,before=old[key],after=new[key]))
+                  except (ValueError,TypeError,KeyError): gap('PREVIOUS_SNAPSHOT_INVALID')
+              else: gap('NO_PREVIOUS_SNAPSHOT')
+              gap('INDEPENDENT_SOURCE_VERIFICATION_NOT_IMPLEMENTED')
+              return dict(lab='07.4',mode='DIAGNOSTIC_ONLY',checkedAt=clock.isoformat(),ageSeconds=age,eventCount=len(rows),missingCategories=missing,technicalValid=not errors,errors=errors,coverageGaps=gaps,changes=changes,coverage='UNVERIFIED',calendarVerified=False,newsLockReady=False)
+          
+          def tests():
+              t=datetime(2026,12,3,15,tzinfo=UTC)
+              e=dict(code='CPI',date='2026-12-10',currency='USD',titleCs='CPI',url='https://example.com',source='FRED',scheduledUtc='2026-12-10T13:30:00+00:00',scheduledPrague='2026-12-10T14:30:00+01:00',verified=False,newsLockReady=False,impactByInstrument={k:'HIGH' for k in INSTRUMENTS})
+              d=dict(lab='07.3',generatedAt=t.isoformat(),impactGeneratedAt=t.isoformat(),dateFrom='2026-11-26',dateTo='2027-01-02',events=[e],diagnostics={})
+              def check(**kw): return verify(dict(d,**kw),t)
+              assert check()['technicalValid']
+              assert not check()['newsLockReady']
+              assert not check(events=[])['technicalValid']
+              assert not check(events=[e,e])['technicalValid']
+              assert not check(generatedAt=(t-timedelta(hours=1)).isoformat())['technicalValid']
+              assert not check(generatedAt=(t+timedelta(seconds=1)).isoformat())['technicalValid']
+              assert not check(events=[dict(e,scheduledPrague='2026-12-10T15:30:00+01:00')])['technicalValid']
+              assert not check(events=[dict(e,verified=True)])['technicalValid']
+              assert not check(mergeIssues=['conflict'])['technicalValid']
+              assert not check(diagnostics={'fed':{'conflicts':['conflict']}})['technicalValid']
+              assert 'NFP' in check()['missingCategories']
+              assert any(g['reason']=='SECONDARY_SOURCE_ONLY' for g in check(events=[dict(e,source='MACROSETUP')])['coverageGaps'])
+              assert any(g['reason']=='TIME_UNVERIFIED' for g in check(events=[dict(e,scheduledUtc=None,scheduledPrague=None)])['coverageGaps'])
+              assert any(g['reason']=='FED_DETAIL_MISSING' for g in check(annualMeetings=[dict(code='FOMC_MEETING_DATE',date='2026-12-09')])['coverageGaps'])
+              old=deepcopy(d); old['events'][0]['scheduledUtc']='2026-12-10T14:30:00+00:00'
+              assert verify(d,t,old)['changes'][0]['kind']=='TIME_CHANGED'
+              assert verify(d,t,dict(d,events=[]))['changes'][0]['kind']=='ADDED'
+              print('VERIFICATION SELF TESTS: 16/16 PASS',flush=True)
+          
+          def main():
+              tests()
+              if '--self-test' in sys.argv: return
+              path=Path('.github/workflows/data-lab-07-3.yml')
+              matches=re.findall(r"(?m)^([ ]*)python3 - <<'PY'\s*\n([\s\S]*?)^\1PY[ \t]*$",path.read_text(encoding='utf-8'))
+              if len(matches)!=1: raise ValueError('Expected exactly one impact heredoc')
+              indent,body=matches[0]; script='\n'.join(line[len(indent):] if line.startswith(indent) else line for line in body.splitlines())+'\n'
+              Path('impact-calendar.json').unlink(missing_ok=True)
+              subprocess.run([sys.executable,'-c',script],check=True,timeout=1800)
+              data=json.loads(Path('impact-calendar.json').read_text(encoding='utf-8'))
+              result=verify(data,datetime.now(UTC))
+              Path('calendar-verification.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
+              print('===== DATA LAB 07.4 RESULTS =====')
+              print(json.dumps(result,ensure_ascii=False,indent=2))
+              print('NEWS LOCK: NOT READY')
+          if __name__=='__main__': main()
+          PY
+      - name: Upload verification report
+        uses: actions/upload-artifact@v4
+        with:
+          name: trading-pro-calendar-verification
+          path: calendar-verification.json
+          if-no-files-found: error
+          retention-days: 7
