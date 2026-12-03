@@ -1,0 +1,128 @@
+name: DATA LAB 07.3 - Market Impact Engine
+"on":
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  market-impact:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Market Impact Engine
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, re, subprocess, sys
+          from pathlib import Path
+          from collections import Counter
+          from datetime import datetime, timezone
+          
+          # Local qualitative policy, not measured volatility or a trading signal.
+          GROUPS = {
+              'XAUUSD': 0, 'NASDAQ100': 1, 'SP500': 1,
+              'WTI': 2, 'BRENT': 2, 'BTCUSD': 3, 'ETHUSD': 3,
+              'XRPUSD': 3, 'NVDA': 1, 'TSLA': 1, 'AAPL': 1, 'PLTR': 1
+          }
+          RULES = {
+              'FOMC_DECISION': (3,3,2,3), 'FOMC_PRESS': (3,3,2,3),
+              'FOMC_MINUTES': (2,2,2,2), 'FOMC_MEETING_DATE': (3,3,2,3),
+              'FOMC_STRATEGY': (2,2,2,2), 'FED_BEIGE_BOOK': (2,2,1,2),
+              'FOMC': (3,3,2,3), 'CPI': (3,3,2,3), 'NFP': (3,3,2,3),
+              'PCE': (3,3,2,3), 'PPI': (2,2,1,2), 'GDP': (2,2,2,2),
+              'JOLTS': (2,2,1,2), 'ADP': (2,2,1,2), 'CLAIMS': (2,2,1,2),
+              'ISM_MFG': (2,2,2,2), 'ISM_SERVICES': (2,2,2,2),
+              'RETAIL': (2,2,2,2), 'TRADE': (2,2,2,2), 'EIA_WPSR': (1,1,3,1)
+          }
+          LABELS = {1:'LOW',2:'MEDIUM',3:'HIGH'}
+          
+          def classify(event):
+              e = dict(event)
+              rule = RULES.get(e.get('code'))
+              e['legacyImpact'] = e.pop('impact', None)
+              e['impactBasis'] = 'LOCAL_POLICY_V1_NOT_EMPIRICAL'
+              e['impactByInstrument'] = {k: LABELS[rule[i]] if rule else 'UNKNOWN' for k,i in GROUPS.items()}
+              e['verified'] = False
+              e['lockPreviewStart'] = e['lockPreviewEnd'] = None
+              e['newsLockReady'] = False
+              return e
+          
+          def enrich(data):
+              if not isinstance(data.get('events'),list) or data.get('lab') != '07.2.3':
+                  raise ValueError('Invalid unified calendar')
+              events = [classify(e) for e in data['events']]
+              keys = [(e['code'],e['date']) for e in events]
+              if len(set(keys)) != len(keys): raise ValueError('Duplicate event')
+              unknown = sorted({e['code'] for e in events if e['code'] not in RULES})
+              past, future, untimed = [], [], []
+              clock = datetime.now(timezone.utc)
+              for e in events:
+                  stamp = e.get('scheduledUtc')
+                  if not stamp: untimed.append(e); continue
+                  t = datetime.fromisoformat(stamp)
+                  if t.utcoffset() is None: raise ValueError('Naive timestamp')
+                  (past if t <= clock else future).append(e)
+              counts = {k: {v:sum(e['impactByInstrument'][k]==v for e in events) for v in ('HIGH','MEDIUM','LOW','UNKNOWN')} for k in GROUPS}
+              result = dict(data)
+              result.update(lab='07.3', mode='DIAGNOSTIC_ONLY', events=events,
+                  historical=past, upcoming=future, timeUnverified=untimed,
+                  impactCounts=counts, unknownImpactCodes=unknown,
+                  impactPolicy='LOCAL_POLICY_V1', impactClassified=not unknown and bool(events),
+                  annualMeetings=[classify(e) for e in data.get('annualMeetings',[])],
+                  impactGeneratedAt=clock.isoformat(), calendarVerified=False, newsLockReady=False)
+              return result
+          
+          def tests():
+              e = {'code':'EIA_WPSR','date':'2026-12-09','verified':True,'lockPreviewStart':'unsafe','impact':'HIGH'}
+              x = classify(e)
+              assert x['impactByInstrument']['WTI']=='HIGH'
+              assert x['impactByInstrument']['XAUUSD']=='LOW'
+              assert x['impactByInstrument']['BRENT']=='HIGH'
+              assert classify(dict(e,code='CPI'))['impactByInstrument']['XAUUSD']=='HIGH'
+              assert classify(dict(e,code='FOMC_PRESS'))['impactByInstrument']['BTCUSD']=='HIGH'
+              assert classify(dict(e,code='CLAIMS'))['impactByInstrument']['NASDAQ100']=='MEDIUM'
+              assert classify(dict(e,code='FOMC_MINUTES'))['impactByInstrument']['XAUUSD']=='MEDIUM'
+              assert set(classify(dict(e,code='NEW'))['impactByInstrument'].values())=={'UNKNOWN'}
+              assert not x['verified'] and not x['newsLockReady'] and x['lockPreviewStart'] is None
+              assert e['verified'] and e['impact']=='HIGH'
+              assert set(x['impactByInstrument'])==set(GROUPS)
+              d={'lab':'07.2.3','events':[e], 'diagnostics':{'test':'UNVERIFIED'},'coverage':'UNVERIFIED'}
+              r=enrich(d)
+              assert r['diagnostics']==d['diagnostics'] and r['coverage']=='UNVERIFIED'
+              assert len(r['timeUnverified'])==1 and not r['calendarVerified']
+              assert sum(r['impactCounts']['WTI'].values())==1
+              assert enrich(dict(d,events=[dict(e,code='NEW')]))['unknownImpactCodes']==['NEW']
+              try: enrich(dict(d,events=[e,e]))
+              except ValueError: pass
+              else: raise AssertionError('Duplicate accepted')
+              print('IMPACT SELF TESTS: 16/16 PASS',flush=True)
+          
+          def main():
+              tests()
+              if '--self-test' in sys.argv: return
+              path=Path('.github/workflows/data-lab-07-2-3.yml')
+              raw=path.read_text(encoding='utf-8')
+              matches=re.findall(r"(?m)^([ ]*)python3 - <<'PY'\s*\n([\s\S]*?)^\1PY[ \t]*$",raw)
+              if len(matches)!=1: raise ValueError('Expected one unified Python heredoc')
+              indent,body=matches[0]
+              script='\n'.join(line[len(indent):] if line.startswith(indent) else line for line in body.splitlines())+'\n'
+              compile(script,str(path),'exec')
+              Path('unified-calendar.json').unlink(missing_ok=True)
+              subprocess.run([sys.executable,'-c',script],check=True,timeout=1800)
+              data=json.loads(Path('unified-calendar.json').read_text(encoding='utf-8'))
+              result=enrich(data)
+              Path('impact-calendar.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
+              print('===== DATA LAB 07.3 RESULTS =====')
+              print(json.dumps({k:result[k] for k in ('lab','impactGeneratedAt','impactPolicy','impactClassified','impactCounts','unknownImpactCodes','missingCategories','mergeIssues','coverage','calendarVerified','newsLockReady')},ensure_ascii=False,indent=2))
+              print('EVENTS:',len(result['events']))
+              print('INSTRUMENTS:',len(GROUPS))
+              print('NEWS LOCK: NOT READY')
+          
+          if __name__=='__main__': main()
+          PY
+      - name: Upload diagnostic impact calendar
+        uses: actions/upload-artifact@v4
+        with:
+          name: trading-pro-impact-calendar
+          path: impact-calendar.json
+          retention-days: 7
