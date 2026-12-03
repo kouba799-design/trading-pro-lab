@@ -1,0 +1,165 @@
+name: DATA LAB 07.2 - Extended Economic Calendar
+"on":
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  extended-calendar-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Run Extended Economic Calendar
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, re, time
+          from datetime import datetime, timedelta, date
+          from zoneinfo import ZoneInfo
+          from urllib.request import Request, urlopen
+          from html.parser import HTMLParser
+          from concurrent.futures import ThreadPoolExecutor
+          UTC=ZoneInfo('UTC'); CZ=ZoneInfo('Europe/Prague'); CT=ZoneInfo('America/Chicago'); ET=ZoneInfo('America/New_York')
+          now=datetime.now(UTC); start=now.astimezone(CZ).date()-timedelta(days=7); end=start+timedelta(days=37)
+          ISM='https://www.ismworld.org/supply-management-news-and-reports/reports/rob-report-calendar'
+          SPECS=[('JOLTS',192,'Job Openings and Labor Turnover Survey','Volná pracovní místa USA'),('CLAIMS',180,'Unemployment Insurance Weekly Claims Report','Týdenní žádosti o podporu'),('RETAIL',9,'Advance Monthly Sales for Retail and Food Services','Maloobchodní tržby USA'),('ADP',194,'ADP National Employment Report','Zaměstnanost v soukromém sektoru')]
+          class Parser(HTMLParser):
+              def __init__(self):
+                  super().__init__(); self.parts=[]; self.rows=[]; self.row=None; self.cell=None; self.hidden=0
+              def handle_starttag(self,tag,attrs):
+                  if tag in ('script','style'): self.hidden+=1
+                  if tag=='tr': self.row=[]
+                  if tag in ('td','th'): self.cell=[]
+              def handle_data(self,s):
+                  if self.hidden or not s.strip(): return
+                  self.parts.append(s.strip())
+                  if self.cell is not None: self.cell.append(s.strip())
+              def handle_endtag(self,tag):
+                  if tag in ('script','style'): self.hidden=max(0,self.hidden-1)
+                  if tag in ('td','th') and self.cell is not None:
+                      if self.row is not None: self.row.append(' '.join(self.cell))
+                      self.cell=None
+                  if tag=='tr' and self.row is not None:
+                      self.rows.append(self.row); self.row=None; self.cell=None
+          
+          def parse(raw):
+              p=Parser(); p.feed(raw); p.close(); return p,' '.join(' '.join(p.parts).split())
+          
+          def fetch(url):
+              for i in range(2):
+                  try:
+                      with urlopen(Request(url,headers={'User-Agent':'TRADING-PRO-DataLab/2.7'}),timeout=15) as r: raw=r.read(5000001)
+                      if len(raw)>5000000: raise ValueError('Response too large')
+                      return raw.decode('utf-8')
+                  except Exception as e:
+                      if i or getattr(e,'code',None) in (401,403,404,429): raise
+                      time.sleep(2)
+          
+          def event(code,title,day,stamp,source,url,basis):
+              return dict(code=code,titleCs=title,date=day.isoformat(),currency='USD',source=source,url=url,scheduledUtc=stamp.astimezone(UTC).isoformat() if stamp else None,scheduledPrague=stamp.astimezone(CZ).isoformat() if stamp else None,timeBasis=basis,status='CANDIDATE',verified=False,lockPreviewStart=None,lockPreviewEnd=None)
+          
+          def fred(raw,spec,url,first,last):
+              code,rid,marker,title=spec; p,text=parse(raw)
+              if 'all times are us central time' not in text.lower(): raise ValueError('FRED timezone missing')
+              day=None; events=[]; issues=[]
+              for row in p.rows:
+                  if len(row)==1:
+                      day=None
+                      try: day=datetime.strptime(re.sub(r'\s+Updated$','',row[0],flags=re.I),'%A %B %d, %Y').date()
+                      except ValueError: pass
+                  elif len(row)==2 and row[1]==marker:
+                      if day is None: issues.append('Missing release date'); continue
+                      if not first<=day<=last: continue
+                      try: stamp=datetime.combine(day,datetime.strptime(row[0].upper(),'%I:%M %p').time(),CT)
+                      except ValueError: stamp=None; issues.append('Missing time: '+str(day))
+                      events.append(event(code,title,day,stamp,'FRED',url,'SOURCE_TIME' if stamp else 'TIME_UNVERIFIED'))
+              if not events: issues.append('No matching releases in window')
+              return events,issues
+          
+          def ism(raw,first,last):
+              p,text=parse(raw); events=[]; issues=[]; covered=set(); seen=set(); header=False
+              # Published calendar dates only; never calculate business days.
+              if len(re.findall(r'10:00\s*a\.m\.\s*\(EST\)',text,re.I))<2: raise ValueError('ISM time rule missing')
+              for row in p.rows:
+                  if len(row)==3 and 'manufacturing' in row[1].lower() and 'services' in row[2].lower(): header=True; continue
+                  if not header or len(row)!=3: continue
+                  m=re.fullmatch(r'([A-Za-z]+)\s+(20\d{2})',row[0])
+                  if not m: continue
+                  try: month=datetime.strptime(m[1],'%B').month; year=int(m[2])
+                  except ValueError: continue
+                  key=(year,month)
+                  if key in seen: issues.append('Duplicate ISM month: '+str(key)); continue
+                  seen.add(key)
+                  for cell,code,title in zip(row[1:],('ISM_MFG','ISM_SERVICES'),('ISM PMI – průmysl','ISM PMI – služby')):
+                      d=re.fullmatch(r'\s*(\d{1,2})\s*\**\s*',cell)
+                      try:
+                          if not d: raise ValueError('Unrecognized date')
+                          day=date(year,month,int(d[1]))
+                          covered.add((year,month,code))
+                          if first<=day<=last:
+                              # Publisher labels time EST; ET interpretation is safe only when offsets agree.
+                              stamp=datetime(day.year,day.month,day.day,10,tzinfo=ET)
+                              if stamp.utcoffset()!=timedelta(hours=-5): stamp=None
+                              events.append(event(code,title,day,stamp,'ISM',ISM,'PUBLISHED_EST_WINTER' if stamp else 'TIMEZONE_UNVERIFIED'))
+                              if stamp is None: issues.append('ISM EST/EDT ambiguity: '+str(day))
+                      except ValueError: issues.append('Invalid ISM row: '+str(row))
+              month=first.replace(day=1)
+              while month<=last:
+                  for code in ('ISM_MFG','ISM_SERVICES'):
+                      if (month.year,month.month,code) not in covered: issues.append('Missing published month: '+str(month)+' '+code)
+                  month=(month.replace(day=28)+timedelta(days=4)).replace(day=1)
+              return events,issues
+          
+          def dedup(rows):
+              result={}
+              for e in rows:
+                  key=(e['code'],e['date'])
+                  if key in result and result[key]!=e: raise ValueError('Conflicting event: '+str(key))
+                  result[key]=e
+              return sorted(result.values(),key=lambda e:(e['date'],e['scheduledUtc'] or '',e['code']))
+          
+          def tests():
+              a=date(2026,12,1); b=date(2026,12,31); s=SPECS[0]
+              f='<table><tr><td>Tuesday December 01, 2026 Updated</td></tr><tr><td>9:00 am</td><td>'+s[2]+'</td></tr></table>All times are US Central Time'
+              r,i=fred(f,s,'TEST',a,b)
+              assert len(r)==1 and not i
+              assert r[0]['scheduledPrague']=='2026-12-01T16:00:00+01:00'
+              assert fred(f.replace('9:00 am','N/A'),s,'TEST',a,b)[0][0]['scheduledUtc'] is None
+              assert not fred(f,s,'TEST',date(2027,1,1),date(2027,1,31))[0]
+              try: fred(f.replace('US Central Time','UTC'),s,'TEST',a,b)
+              except ValueError: pass
+              else: raise AssertionError('Timezone guard')
+              h='10:00 a.m. (EST) 10:00 a.m. (EST)<table><tr><th>Month</th><th>Manufacturing PMI</th><th>Services PMI</th></tr><tr><td>December 2026</td><td>1</td><td>3</td></tr></table>'
+              r,i=ism(h,a,b)
+              assert len(r)==2 and not i
+              assert r[1]['scheduledPrague']=='2026-12-03T16:00:00+01:00'
+              assert ism(h,a,date(2027,1,2))[1]
+              assert len(dedup(r+r))==2
+              try: dedup(r+[dict(r[0],scheduledUtc=None)])
+              except ValueError: pass
+              else: raise AssertionError('Conflict guard')
+              assert all(not e['verified'] and e['lockPreviewStart'] is None for e in r)
+              print('SELF TESTS: 11/11 PASS')
+          
+          def job(spec):
+              url=f'https://fred.stlouisfed.org/releases/calendar?rid={spec[1]}&vs={start}&ve={end}&view=month'
+              try:
+                  rows,issues=fred(fetch(url),spec,url,start,end)
+                  return rows,dict(code=spec[0],url=url,status='PARTIAL_UNVERIFIED' if rows and issues else 'CANDIDATES_FOUND' if rows else 'UNVERIFIED',count=len(rows),issues=issues)
+              except Exception as e: return [],dict(code=spec[0],url=url,status='UNVERIFIED',error=str(e))
+          
+          def main():
+              tests(); events=[]; diagnostics=[]
+              with ThreadPoolExecutor(max_workers=3) as pool:
+                  for rows,d in pool.map(job,SPECS): events.extend(rows); diagnostics.append(d)
+              try:
+                  rows,issues=ism(fetch(ISM),start,end); events.extend(rows)
+                  for code in ('ISM_MFG','ISM_SERVICES'):
+                      count=sum(e['code']==code for e in rows)
+                      diagnostics.append(dict(code=code,url=ISM,count=count,status='PARTIAL_UNVERIFIED' if count and issues else 'CANDIDATES_FOUND' if count else 'UNVERIFIED',issues=issues))
+              except Exception as e:
+                  for code in ('ISM_MFG','ISM_SERVICES'): diagnostics.append(dict(code=code,url=ISM,status='UNVERIFIED',error=str(e)))
+              events=dedup(events)
+              result=dict(version='2.7',lab='07.2',mode='DIAGNOSTIC_ONLY',generatedAt=now.isoformat(),dateFrom=start.isoformat(),dateTo=end.isoformat(),events=events,diagnostics=diagnostics,coverage='UNVERIFIED',calendarVerified=False,newsLockReady=False)
+              print('===== DATA LAB 07.2 RESULTS ====='); print(json.dumps(result,ensure_ascii=False,indent=2)); print('NEWS LOCK: NOT READY')
+          if __name__=='__main__': main()
+          PY
