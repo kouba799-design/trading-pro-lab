@@ -1,0 +1,201 @@
+name: DATA LAB 07.1.3 - FED Annual Calendar and Fallback
+"on":
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fed-calendar-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Run FED Annual Calendar and Fallback
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, re
+          from datetime import datetime, timedelta, date
+          from zoneinfo import ZoneInfo
+          from urllib.request import Request, urlopen
+          from urllib.error import HTTPError
+          from html.parser import HTMLParser
+          ET=ZoneInfo('America/New_York'); CZ=ZoneInfo('Europe/Prague'); UTC=ZoneInfo('UTC')
+          now=datetime.now(UTC); today=now.astimezone(CZ).date()
+          start=today-timedelta(days=7); end=start+timedelta(days=37)
+          titles={'FOMC Meeting':('FOMC_DECISION','Rozhodnutí FOMC'), 'FOMC Press Conference':('FOMC_PRESS','Tisková konference Fedu'), 'FOMC Minutes':('FOMC_MINUTES','Zápis FOMC'), 'Beige Book':('FED_BEIGE_BOOK','Béžová kniha Fedu')}
+          clock_re=re.compile(r'\d{1,2}:\d{2}\s*[ap]\.?m\.?',re.I)
+          class Parser(HTMLParser):
+              def __init__(self):
+                  super().__init__(); self.sections=[]; self.heading=None; self.hidden=0
+              def handle_starttag(self,tag,attrs):
+                  if tag in ('script','style'): self.hidden+=1
+                  if tag=='h4': self.heading=[]
+              def handle_endtag(self,tag):
+                  if tag in ('script','style'): self.hidden=max(0,self.hidden-1)
+                  if tag=='h4' and self.heading is not None:
+                      self.sections.append((' '.join(self.heading),[])); self.heading=None
+              def handle_data(self,data):
+                  s=' '.join(data.split())
+                  if self.hidden or not s: return
+                  if self.heading is not None: self.heading.append(s)
+                  elif self.sections: self.sections[-1][1].append(s)
+          def parse(raw,month,url):
+              p=Parser(); p.feed(raw); p.close()
+              expected=month.strftime('%B %Y')
+              if expected not in [h for h,_ in p.sections]: raise ValueError('Month heading missing')
+              events=[]; issues=[]; seen=set(); sections=[]
+              for heading,parts in p.sections:
+                  if heading not in ('FOMC Meetings','Beige Book'): continue
+                  sections.append(heading)
+                  # Heading boundaries prevent the November cross-section collision.
+                  indices=[i for i,s in enumerate(parts) if clock_re.fullmatch(s)]
+                  if not indices:
+                      issues.append({'reason':'NO_TIMED_ROWS','section':heading}); continue
+                  prefix=[s for s in parts[:indices[0]] if s not in ('Time:','Release Date(s):')]
+                  if prefix: issues.append({'reason':'UNPARSED_PREFIX','section':heading,'row':prefix})
+                  for k,i in enumerate(indices):
+                      row=parts[i:indices[k+1] if k+1<len(indices) else len(parts)]
+                      names=[s for s in row if s in titles]; days=[s for s in row if re.fullmatch(r'\d{1,2}',s)]
+                      try:
+                          if len(names)!=1 or len(days)!=1: raise ValueError('Ambiguous row')
+                          name=names[0]
+                          if (heading=='Beige Book')!=(name=='Beige Book'): raise ValueError('Wrong section')
+                          day=month.replace(day=int(days[0])); clock=datetime.strptime(row[0].replace('.','').upper(),'%I:%M %p').time()
+                          stamp=datetime.combine(day,clock,ET); code,cs=titles[name]; key=(code,day)
+                          if key in seen: raise ValueError('Duplicate event')
+                          seen.add(key)
+                          events.append(dict(code=code,titleOriginal=name,titleCs=cs,source='FED_MONTHLY',date=day.isoformat(),currency='USD',scheduledUtc=stamp.astimezone(UTC).isoformat(),scheduledPrague=stamp.astimezone(CZ).isoformat(),verified=False,status='CANDIDATE',url=url))
+                      except ValueError as exc: issues.append(dict(reason=str(exc),section=heading,row=row))
+              if not sections: issues.append(dict(reason='TARGET_SECTIONS_MISSING'))
+              return events,issues,sections
+
+          def http_status(code,future):
+              return 'FUTURE_MONTH_UNAVAILABLE' if code==404 and future else 'UNVERIFIED'
+
+          def tests():
+              # Synthetic HTML fixtures based on visible FED headings and observed log rows.
+              nov='<h4>November 2026</h4><h4>FOMC Meetings</h4><h6>Time:</h6><h6>Release Date(s):</h6><div>2:00 p.m.</div><div>FOMC Minutes</div><div>Meeting of October 27-28</div><div>18</div><h4>Beige Book</h4><h6>Time:</h6><h6>Release Date(s):</h6><div>2:00 p.m.</div><div>Beige Book</div><div>25</div><h4>Statistical Releases</h4><div>2:00 p.m.</div><div>Other release</div><div>25</div>'
+              dec='<h4>December 2026</h4><h4>FOMC Meetings</h4><div>2:00 p.m.</div><div>FOMC Minutes</div><div>30</div><div>2:30 p.m.</div><a>FOMC Press Conference</a><div>9</div><div>2:00 p.m.</div><div>FOMC Meeting</div><div>Press Conference</div><div>9</div><h4>Statistical Releases</h4>'
+              a,b,c=parse(nov,date(2026,11,1),'TEST')
+              assert len(a)==2 and not b and len(c)==2
+              assert a[0]['code']=='FOMC_MINUTES' and a[0]['date']=='2026-11-18'
+              assert a[1]['code']=='FED_BEIGE_BOOK' and a[1]['scheduledPrague']=='2026-11-25T20:00:00+01:00'
+              a,b,c=parse(dec,date(2026,12,1),'TEST')
+              assert len(a)==3 and not b
+              assert a[0]['scheduledPrague']=='2026-12-30T20:00:00+01:00'
+              assert a[1]['scheduledPrague']=='2026-12-09T20:30:00+01:00'
+              assert a[2]['scheduledPrague']=='2026-12-09T20:00:00+01:00'
+              a,b,c=parse(dec.replace('FOMC Minutes','Unknown event'),date(2026,12,1),'TEST')
+              assert len(a)==2 and len(b)==1
+              a,b,c=parse(dec.replace('<div>30</div>','<div>32</div>'),date(2026,12,1),'TEST')
+              assert len(a)==2 and len(b)==1
+              assert http_status(404,True)=='FUTURE_MONTH_UNAVAILABLE'
+              assert http_status(404,False)=='UNVERIFIED'
+              assert http_status(503,True)=='UNVERIFIED'
+              print('SELF TESTS: 12/12 PASS')
+
+
+          ANNUAL='https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm'
+          MONTHS='January February March April May June July August September October November December'.split()
+          class Flat(HTMLParser):
+              def __init__(self):
+                  super().__init__(); self.parts=[]; self.hidden=0
+              def handle_starttag(self,tag,attrs):
+                  if tag in ('script','style'): self.hidden+=1
+              def handle_endtag(self,tag):
+                  if tag in ('script','style'): self.hidden=max(0,self.hidden-1)
+              def handle_data(self,data):
+                  if not self.hidden and data.strip(): self.parts.append(' '.join(data.split()))
+
+          def annual(raw,years):
+              p=Flat(); p.feed(raw); text=' '.join(p.parts)
+              sections=list(re.finditer(r'\b(20\d{2}) FOMC Meetings\b',text))
+              names='|'.join(MONTHS+[m[:3] for m in MONTHS])
+              pattern=re.compile(r'\b('+names+r')(?:/('+names+r'))?\s+(\d{1,2})\s*[-–—]\s*(\d{1,2})(\*)?(?:\s+(Monetary Policy Strategy Meeting))?(?=\s|$)',re.I)
+              out=[]; diag=[]
+              for year in years:
+                  found=[i for i,s in enumerate(sections) if int(s.group(1))==year]
+                  if len(found)!=1:
+                      diag.append(dict(year=year,status='UNVERIFIED',reason='Missing or duplicate year')); continue
+                  i=found[0]; body=text[sections[i].end():sections[i+1].start() if i+1<len(sections) else len(text)]
+                  body=re.split(r'\bNote:|Back to Top|Last Update:',body,maxsplit=1)[0]
+                  rows=[]; issues=[]
+                  for m in pattern.finditer(body):
+                      try:
+                          a=MONTHS.index(next(n for n in MONTHS if n[:3].lower()==m[1][:3].lower()))+1
+                          b=MONTHS.index(next(n for n in MONTHS if n[:3].lower()==(m[2] or m[1])[:3].lower()))+1
+                          first=date(year,a,int(m[3])); last=date(year+(b<a),b,int(m[4]))
+                          if last-first!=timedelta(days=1): raise ValueError('Nonconsecutive meeting')
+                          rows.append(dict(code='FOMC_STRATEGY' if m[6] else 'FOMC_MEETING_DATE',titleCs='Strategické zasedání Fedu' if m[6] else 'Zasedání FOMC – předběžný termín',source='FED_ANNUAL',date=last.isoformat(),meetingStart=first.isoformat(),currency='USD',scheduledUtc=None,scheduledPrague=None,verified=False,status='TENTATIVE',url=ANNUAL))
+                      except (ValueError,StopIteration) as e: issues.append(str(e))
+                  if len({r['date'] for r in rows})!=len(rows): issues.append('Duplicate meeting dates')
+                  diag.append(dict(year=year,status='CANDIDATES_FOUND' if len(rows)==8 and not issues else 'PARTIAL_UNVERIFIED',count=len(rows),issues=issues))
+                  out.extend(rows)
+              return out,diag
+
+          def merge(monthly,yearly):
+              result={}; conflicts=[]
+              for e in monthly:
+                  key=(e['code'],e['date'])
+                  if key in result and result[key]!=e: conflicts.append(dict(reason='CONFLICTING_MONTHLY',key=key))
+                  else: result[key]=e
+              for e in yearly:
+                  day=e['date']; key=(e['code'],day)
+                  if e['code']=='FOMC_MEETING_DATE' and ('FOMC_DECISION',day) in result: continue
+                  if e['code']=='FOMC_STRATEGY' and ('FOMC_DECISION',day) in result: conflicts.append(dict(reason='STRATEGY_DECISION_CONFLICT',date=day))
+                  result.setdefault(key,e)
+              annual_days={e['date'] for e in yearly if e['code']=='FOMC_MEETING_DATE'}
+              annual_months={d[:7] for d in annual_days}
+              for e in monthly:
+                  if e['code']=='FOMC_DECISION' and e['date'][:7] in annual_months and e['date'] not in annual_days:
+                      conflicts.append(dict(reason='ANNUAL_MONTHLY_DATE_MISMATCH',date=e['date']))
+              return sorted(result.values(),key=lambda e:(e['date'],e['scheduledUtc'] or '',e['code'])),conflicts
+
+          def fallback_tests():
+              raw='<h4>2026 FOMC Meetings</h4>December 8-9*<h4>2027 FOMC Meetings</h4>January 26-27 March 16-17 April 27-28 June 8-9 July 27-28 September 14-15 October 26-27 Monetary Policy Strategy Meeting November 16-17 Note: January 25-26, 2028'
+              a,d=annual(raw,[2026,2027,2028])
+              assert len(a)==9
+              assert d[1]['status']=='CANDIDATES_FOUND'
+              assert d[2]['status']=='UNVERIFIED'
+              assert a[1]['date']=='2027-01-27'
+              assert a[-2]['code']=='FOMC_STRATEGY'
+              assert all(e['scheduledUtc'] is None and not e['verified'] for e in a)
+              m=dict(a[0],code='FOMC_DECISION',source='FED_MONTHLY',scheduledUtc='2026-12-09T19:00:00+00:00')
+              r,c=merge([m,m],a)
+              assert len(r)==9 and not c
+              assert not any(e['code']=='FOMC_MEETING_DATE' and e['date']==m['date'] for e in r)
+              assert any(e['date']=='2027-01-27' for e in r)
+              assert merge([dict(m,date='2026-12-10')],a)[1]
+              revised,_=annual(raw.replace('January 26-27','January 25-26'),[2027])
+              assert revised[0]['date']=='2027-01-26' and revised[0]['date']!=a[1]['date']
+              assert annual('<h4>2027 FOMC Meetings</h4>Jan/Feb 31-1',[2027])[0][0]['date']=='2027-02-01'
+              print('FALLBACK SELF TESTS: 12/12 PASS')
+
+          def fetch(url):
+              req=Request(url,headers={'User-Agent':'TRADING-PRO-DataLab/2.7'})
+              with urlopen(req,timeout=15) as response: raw=response.read(5000001)
+              if len(raw)>5000000: raise ValueError('Response too large')
+              return raw.decode('utf-8')
+
+          def main():
+              tests(); fallback_tests(); monthly=[]; diagnostics=[]; month=start.replace(day=1)
+              while month<=end:
+                  url='https://www.federalreserve.gov/newsevents/'+month.strftime('%Y-%B').lower()+'.htm'
+                  try:
+                      rows,issues,sections=parse(fetch(url),month,url)
+                      monthly.extend(rows)
+                      diagnostics.append(dict(url=url,status='PARTIAL_UNVERIFIED' if issues else 'CANDIDATES_FOUND',count=len(rows),issues=issues))
+                  except HTTPError as e:
+                      diagnostics.append(dict(url=url,status=http_status(e.code,month>today.replace(day=1)),httpStatus=e.code))
+                  except Exception as e: diagnostics.append(dict(url=url,status='UNVERIFIED',error=str(e)))
+                  month=(month.replace(day=28)+timedelta(days=4)).replace(day=1)
+              years=list(range(start.year,max(end.year,today.year+1)+1))
+              try: yearly,annual_diag=annual(fetch(ANNUAL),years)
+              except Exception as e: yearly=[]; annual_diag=[dict(status='UNVERIFIED',error=str(e))]
+              combined,conflicts=merge(monthly,yearly)
+              events=[e for e in combined if start<=date.fromisoformat(e['date'])<=end]
+              result=dict(dateFrom=start.isoformat(),dateTo=end.isoformat(),events=events,annualMeetings=yearly,monthlyDiagnostics=diagnostics,annualDiagnostics=annual_diag,conflicts=conflicts,coverage='UNVERIFIED',calendarVerified=False,newsLockReady=False)
+              print('===== DATA LAB 07.1.3 RESULTS =====')
+              print(json.dumps(result,ensure_ascii=False,indent=2))
+              print('NEWS LOCK: NOT READY')
+          if __name__=='__main__': main()
+          PY
