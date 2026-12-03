@@ -1,0 +1,145 @@
+name: DATA LAB 07.2.3 - Unified Economic Calendar
+"on":
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  unified-calendar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Unified Calendar Engine
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, re, subprocess, sys, tempfile
+          from pathlib import Path
+          from datetime import datetime, timedelta, date, timezone
+          from zoneinfo import ZoneInfo
+          from collections import Counter
+          
+          CZ=ZoneInfo('Europe/Prague'); UTC=timezone.utc
+          now=datetime.now(UTC); start=now.astimezone(CZ).date()-timedelta(days=7); end=start+timedelta(days=37)
+          MODULES=[('master','04-5','MASTER CALENDAR'),('fed','07-1-3','DATA LAB 07.1.3 RESULTS'),('extended','07-2-1','DATA LAB 07.2.1 RESULTS'),('ism','07-2-2','DATA LAB 07.2.2 RESULTS')]
+          EXPECTED={'CPI','NFP','PPI','GDP','PCE','TRADE','EIA_WPSR','JOLTS','CLAIMS','RETAIL','ADP','ISM_MFG','ISM_SERVICES'}
+          FED_CODES={'FOMC','FOMC_MEETING_DATE','FOMC_DECISION','FOMC_PRESS','FOMC_MINUTES','FED_BEIGE_BOOK','FOMC_STRATEGY'}
+          
+          def extract(raw):
+              m=re.findall(r"(?m)^([ ]*)python3 - <<'PY'\s*\n([\s\S]*?)^\1PY[ \t]*$",raw)
+              if len(m)!=1: raise ValueError('Expected exactly one Python heredoc')
+              indent,body=m[0]
+              return '\n'.join(line[len(indent):] if line.startswith(indent) else line for line in body.splitlines())+'\n'
+          
+          def read_result(output,marker):
+              tail=output.split('===== '+marker+' =====',1)[1].lstrip()
+              result,_=json.JSONDecoder().raw_decode(tail)
+              if not isinstance(result,dict) or not isinstance(result.get('events'),list): raise ValueError('Invalid result schema')
+              return result
+          
+          def run_module(root,version,marker):
+              path=root/'.github'/'workflows'/('data-lab-'+version+'.yml')
+              script=extract(path.read_text(encoding='utf-8')); compile(script,str(path),'exec')
+              with tempfile.TemporaryDirectory() as tmp:
+                  proc=subprocess.run([sys.executable,'-c',script],cwd=tmp,capture_output=True,text=True,timeout=420)
+                  if proc.returncode: raise RuntimeError('Module failed: '+proc.stderr[-1500:])
+                  data=read_result(proc.stdout,marker)
+                  print('MODULE',version,'events',len(data['events']),flush=True)
+                  return data
+          
+          def normalize(e,first,last):
+              x=dict(e); day=date.fromisoformat(x['date'])
+              if not first<=day<=last: return None
+              if x['code'] not in EXPECTED|FED_CODES or x.get('currency')!='USD' or not x.get('source') or not x.get('url') or not x.get('titleCs'): raise ValueError('Invalid event fields')
+              stamp=x.get('scheduledUtc')
+              if stamp:
+                  t=datetime.fromisoformat(stamp)
+                  if t.utcoffset() is None: raise ValueError('Naive timestamp')
+                  if not x.get('scheduledPrague'): raise ValueError('Missing Prague time')
+                  local=datetime.fromisoformat(x['scheduledPrague'])
+                  if local.utcoffset() is None or local!=t or local.utcoffset()!=t.astimezone(CZ).utcoffset(): raise ValueError('Prague time mismatch')
+                  x['scheduledUtc']=t.astimezone(UTC).isoformat(); x['scheduledPrague']=t.astimezone(CZ).isoformat()
+              elif x.get('scheduledPrague'): raise ValueError('Missing UTC timestamp')
+              x['verified']=False; x['lockPreviewStart']=None; x['lockPreviewEnd']=None
+              x['status']='TENTATIVE' if x['code'] in ('FOMC_MEETING_DATE','FOMC_STRATEGY') else 'CANDIDATE'
+              return x
+          
+          def unify(inputs,first,last,clock):
+              buckets={}; issues=[]; duplicates=0; replaced=0
+              for module,data in inputs.items():
+                  for raw in data.get('events',[]):
+                      try:
+                          e=normalize(raw,first,last)
+                          if e is None: continue
+                          if module=='extended' and e['code'] in ('ISM_MFG','ISM_SERVICES'): continue
+                          if module=='master' and e['code']=='FOMC': e['code']='FOMC_MEETING_DATE'; e['status']='TENTATIVE'
+                          key=(e['code'],e['date']); buckets.setdefault(key,[]).append(e)
+                      except (ValueError,TypeError,KeyError) as exc: issues.append(dict(module=module,error=str(exc),event=raw))
+              chosen={}
+              for key,rows in buckets.items():
+                  times={r['scheduledUtc'] for r in rows if r.get('scheduledUtc')}
+                  if len(times)>1:
+                      issues.append(dict(reason='CONFLICTING_TIME',key=key,events=rows)); continue
+                  rows.sort(key=lambda r:(bool(r.get('scheduledUtc')),r['source']=='FED_ANNUAL'),reverse=True)
+                  chosen[key]=rows[0]; duplicates+=len(rows)-1
+              for key in list(chosen):
+                  code,day=key
+                  if code=='FOMC_MEETING_DATE' and ('FOMC_DECISION',day) in chosen:
+                      if chosen[('FOMC_DECISION',day)].get('scheduledUtc'):
+                          del chosen[key]; replaced+=1
+                  elif code=='FOMC_STRATEGY' and ('FOMC_DECISION',day) in chosen:
+                      issues.append(dict(reason='STRATEGY_CONFLICT',date=day))
+              rows=sorted(chosen.values(),key=lambda e:(e['date'],e.get('scheduledUtc') or '',e['code']))
+              past=[]; future=[]; unknown=[]
+              for e in rows:
+                  if not e.get('scheduledUtc'): unknown.append(e)
+                  elif datetime.fromisoformat(e['scheduledUtc'])<=clock: past.append(e)
+                  else: future.append(e)
+              return dict(events=rows,historical=past,upcoming=future,timeUnverified=unknown,duplicatesRemoved=duplicates,annualReplaced=replaced,mergeIssues=issues)
+          
+          def tests():
+              a=date(2026,12,1); b=date(2026,12,31); t=datetime(2026,12,3,12,tzinfo=UTC)
+              e=dict(code='CPI',date='2026-12-10',currency='USD',source='FRED',url='TEST',titleCs='CPI',scheduledUtc='2026-12-10T13:30:00+00:00',scheduledPrague='2026-12-10T14:30:00+01:00')
+              old=dict(e,code='FOMC',source='FED',scheduledUtc=None,scheduledPrague=None)
+              decision=dict(e,code='FOMC_DECISION',source='FED_MONTHLY')
+              def run(rows): return unify({'master':{'events':rows}},a,b,t)
+              assert len(run([e,e])['events'])==1
+              assert run([e,e])['duplicatesRemoved']==1
+              assert run([old,decision])['annualReplaced']==1
+              assert len(run([old,decision])['events'])==1
+              assert len(run([old])['timeUnverified'])==1
+              assert len(run([e])['upcoming'])==1
+              assert len(unify({'master':{'events':[e]}},a,b,datetime(2026,12,11,tzinfo=UTC))['historical'])==1
+              assert not run([dict(e,date='2027-01-01')])['events']
+              assert run([dict(e,scheduledPrague='2026-12-10T15:30:00+01:00')])['mergeIssues']
+              assert run([e,dict(e,scheduledUtc='2026-12-10T14:30:00+00:00',scheduledPrague='2026-12-10T15:30:00+01:00')])['mergeIssues']
+              assert run([dict(e,verified=True,lockPreviewStart='unsafe')])['events'][0]['lockPreviewStart'] is None
+              assert not run([dict(e,verified=True)])['events'][0]['verified']
+              print('UNIFIED SELF TESTS: 12/12 PASS')
+          
+          def main():
+              tests(); inputs={}; diagnostics={}; root=Path.cwd()
+              for name,version,marker in MODULES:
+                  try:
+                      data=run_module(root,version,marker)
+                      inputs[name]=data
+                      diagnostics[name]={k:v for k,v in data.items() if k in ('diagnostics','monthlyDiagnostics','annualDiagnostics','conflicts','dateFrom','dateTo','coverage')}
+                      diagnostics[name]['status']='RESULT_RECEIVED'
+                      if data.get('dateFrom')!=start.isoformat() or data.get('dateTo')!=end.isoformat():
+                          diagnostics[name]['windowMismatch']=True
+                          del inputs[name]
+                  except Exception as exc: diagnostics[name]=dict(status='UNVERIFIED',error=str(exc))
+              result=unify(inputs,start,end,now)
+              counts=Counter(e['code'] for e in result['events'])
+              result.update(version='2.7',lab='07.2.3',mode='DIAGNOSTIC_ONLY',generatedAt=now.isoformat(),dateFrom=start.isoformat(),dateTo=end.isoformat(),diagnostics=diagnostics,counts=dict(counts),missingCategories=sorted(EXPECTED-set(counts)),annualMeetings=inputs.get('fed',{}).get('annualMeetings',[]),coverage='UNVERIFIED',calendarVerified=False,newsLockReady=False)
+              Path('unified-calendar.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
+              print('===== DATA LAB 07.2.3 RESULTS ====='); print(json.dumps(result,ensure_ascii=False,indent=2)); print('NEWS LOCK: NOT READY')
+          
+          if __name__=='__main__': main()
+          PY
+      - name: Upload diagnostic calendar
+        uses: actions/upload-artifact@v4
+        with:
+          name: trading-pro-unified-calendar
+          path: unified-calendar.json
+          retention-days: 7
