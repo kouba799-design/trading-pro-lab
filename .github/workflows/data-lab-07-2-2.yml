@@ -1,0 +1,105 @@
+name: DATA LAB 07.2.2 - ISM Alternative Source Discovery
+"on":
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ism-discovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Run ISM Alternative Source Discovery
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json,re,time
+          from datetime import datetime,timedelta,date
+          from zoneinfo import ZoneInfo
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlsplit
+          from html.parser import HTMLParser
+          UTC=ZoneInfo('UTC'); CZ=ZoneInfo('Europe/Prague'); ET=ZoneInfo('America/New_York')
+          now=datetime.now(UTC); start=now.astimezone(CZ).date()-timedelta(days=7); end=start+timedelta(days=37)
+          BASE='https://www.macrosetup.com/economic-calendar/'
+          SOURCES=[('ISM_MFG',BASE+'ism-manufacturing-pmi'),('ISM_SERVICES',BASE+'ism-services-pmi')]
+          class Table(HTMLParser):
+              def __init__(self):
+                  super().__init__(); self.tables=[]; self.table=None; self.row=None; self.cell=None
+              def handle_starttag(self,t,a):
+                  if t=='table': self.table=[]
+                  elif t=='tr' and self.table is not None: self.row=[]
+                  elif t in ('td','th') and self.row is not None: self.cell=[]
+              def handle_data(self,s):
+                  if self.cell is not None: self.cell.append(s)
+              def handle_endtag(self,t):
+                  if t in ('td','th') and self.cell is not None:
+                      self.row.append(' '.join(' '.join(self.cell).split())); self.cell=None
+                  elif t=='tr' and self.row is not None:
+                      self.table.append(self.row); self.row=None
+                  elif t=='table' and self.table is not None:
+                      self.tables.append(self.table); self.table=None
+          
+          def parse(raw,code,url,first,last):
+              p=Table(); p.feed(raw); events=[]; issues=[]; covered=set(); seen=set()
+              for table in p.tables:
+                  if not table or len(table[0])!=3: continue
+                  head=' '.join(table[0]).lower()
+                  if not all(x in head for x in ('release day','covers','utc')): continue
+                  for row in table[1:]:
+                      try:
+                          if len(row)!=3: raise ValueError('Unexpected columns')
+                          d=re.fullmatch(r'(?:[A-Za-z]+\s+)?(\d{1,2})\s+([A-Za-z]+)(?:\s+(20\d{2}))?',row[0])
+                          if not d: raise ValueError('Unknown release date')
+                          ref=datetime.strptime(row[1],'%B %Y').date()
+                          nxt=(ref.replace(day=28)+timedelta(days=4)).replace(day=1)
+                          mon=d[2].replace('Sept','Sep')
+                          month=next(i for i in range(1,13) if mon.lower() in (date(2000,i,1).strftime('%b').lower(),date(2000,i,1).strftime('%B').lower()))
+                          day=date(int(d[3]) if d[3] else nxt.year,month,int(d[1]))
+                          if (day.year,day.month)!=(nxt.year,nxt.month): raise ValueError('Reference month mismatch')
+                          clock=datetime.strptime(row[2],'%H:%M').time(); stamp=datetime.combine(day,clock,UTC)
+                          if stamp.astimezone(ET).strftime('%H:%M')!='10:00': raise ValueError('Unexpected release time')
+                          if day in seen: raise ValueError('Duplicate release')
+                          seen.add(day); covered.add((day.year,day.month))
+                          if first<=day<=last:
+                              events.append(dict(code=code,source='MACROSETUP',date=day.isoformat(),currency='USD',titleCs='ISM PMI – průmysl' if code=='ISM_MFG' else 'ISM PMI – služby',scheduledUtc=stamp.isoformat(),scheduledPrague=stamp.astimezone(CZ).isoformat(),status='CANDIDATE',verified=False,timeBasis='SECONDARY_SOURCE_UTC',url=url,lockPreviewStart=None,lockPreviewEnd=None))
+                      except (ValueError,StopIteration) as e: issues.append(dict(row=row,error=str(e)))
+              if not covered: issues.append('No recognized release table')
+              m=first.replace(day=1)
+              while m<=last:
+                  if (m.year,m.month) not in covered: issues.append('Missing month: '+m.isoformat())
+                  m=(m.replace(day=28)+timedelta(days=4)).replace(day=1)
+              return events,issues,len(covered)
+          
+          def fetch(url):
+              t=time.monotonic()
+              with urlopen(Request(url,headers={'User-Agent':'TRADING-PRO-DataLab/2.7'}),timeout=20) as r:
+                  final=urlsplit(r.geturl()); raw=r.read(5000001); status=r.status
+              if final.hostname not in ('www.macrosetup.com','macrosetup.com'): raise ValueError('Unexpected redirect host: '+str(final.hostname))
+              if re.search(r'login|sign.?in|sso',final.path,re.I): raise ValueError('Login required')
+              if len(raw)>5000000: raise ValueError('Response too large')
+              return raw.decode('utf-8'),dict(httpStatus=status,bytes=len(raw),elapsedSeconds=round(time.monotonic()-t,2))
+          
+          def tests():
+              h='<table><tr><th>Release day</th><th>Covers</th><th>Time, UTC</th></tr><tr><td>Thu 3 Dec</td><td>November 2026</td><td>15:00</td></tr></table>'
+              a=date(2026,12,1); b=date(2026,12,31)
+              r,i,n=parse(h,'ISM_SERVICES','TEST',a,b)
+              assert len(r)==1 and not i and n==1
+              assert r[0]['scheduledPrague']=='2026-12-03T16:00:00+01:00'
+              assert not r[0]['verified'] and r[0]['lockPreviewStart'] is None
+              assert parse(h,'ISM_SERVICES','TEST',a,date(2027,1,2))[1]
+              assert not parse(h.replace('15:00','14:00'),'ISM_SERVICES','TEST',a,b)[0]
+              assert not parse('<html>Login</html>','ISM_SERVICES','TEST',a,b)[0]
+              print('SELF TESTS: 6/6 PASS')
+          
+          def main():
+              tests(); events=[]; diagnostics=[]
+              for code,url in SOURCES:
+                  try:
+                      raw,trace=fetch(url); rows,issues,months=parse(raw,code,url,start,end); events.extend(rows)
+                      diagnostics.append(dict(code=code,url=url,status='PARTIAL_UNVERIFIED' if rows and issues else 'CANDIDATES_FOUND' if rows else 'UNVERIFIED',count=len(rows),monthsParsed=months,issues=issues,request=trace))
+                  except Exception as e: diagnostics.append(dict(code=code,url=url,status='UNVERIFIED',error=str(e)))
+              print('===== DATA LAB 07.2.2 RESULTS =====')
+              print(json.dumps(dict(dateFrom=start.isoformat(),dateTo=end.isoformat(),events=sorted(events,key=lambda e:e['scheduledUtc']),diagnostics=diagnostics,coverage='UNVERIFIED',calendarVerified=False,newsLockReady=False),ensure_ascii=False,indent=2))
+              print('NEWS LOCK: NOT READY')
+          if __name__=='__main__': main()
+          PY
