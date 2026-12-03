@@ -1,0 +1,107 @@
+name: DATA LAB 07.1.1 - FED Calendar Engine FIX
+"on":
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fed-calendar-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Run FED Calendar Engine
+        run: |
+          python3 - <<'PY'
+          import json, re
+          from urllib.error import HTTPError
+          from datetime import datetime, timedelta, date
+          from zoneinfo import ZoneInfo
+          from urllib.request import Request, urlopen
+          from html.parser import HTMLParser
+          ET = ZoneInfo('America/New_York')
+          CZ = ZoneInfo('Europe/Prague')
+          UTC = ZoneInfo('UTC')
+          now = datetime.now(UTC)
+          start = now.astimezone(CZ).date()-timedelta(days=7)
+          end = start+timedelta(days=37)
+          titles = {'FOMC Meeting':'FOMC_DECISION', 'FOMC Press Conference':'FOMC_PRESS', 'FOMC Minutes':'FOMC_MINUTES', 'Beige Book':'FED_BEIGE_BOOK'}
+          class Parser(HTMLParser):
+              def __init__(self):
+                  super().__init__(); self.parts=[]; self.hidden=0
+              def handle_starttag(self, tag, attrs):
+                  if tag in ('script','style'): self.hidden+=1
+              def handle_endtag(self, tag):
+                  if tag in ('script','style'): self.hidden=max(0,self.hidden-1)
+              def handle_data(self, data):
+                  if not self.hidden and data.strip(): self.parts.append(' '.join(data.split()))
+          def parse(parts, month, url):
+              if 'FOMC Meetings' not in parts:
+                  raise ValueError('FOMC section missing')
+              section=parts[parts.index('FOMC Meetings')+1:]
+              for heading in ('Statistical Releases','Other','Speeches','Testimony'):
+                  if heading in section: section=section[:section.index(heading)]
+              times=list(i for i,s in enumerate(section) if re.fullmatch(r'\d{1,2}:\d{2}\s*[ap]\.m\.',s,re.I))
+              events=[]; issues=[]
+              for i,j in enumerate(times):
+                  row=section[j:times[i+1] if i+1<len(times) else len(section)]
+                  matched=[s for s in row if s in titles]
+                  days=[s for s in row if re.fullmatch(r'\d{1,2}',s)]
+                  if len(matched)!=1 or len(days)!=1:
+                      issues.append(dict(reason='UNKNOWN_OR_AMBIGUOUS_ROW',row=row))
+                      continue
+                  try:
+                      day=month.replace(day=int(days[0]))
+                      clock=datetime.strptime(row[0].replace('.','').upper(),'%I:%M %p').time()
+                  except ValueError as error:
+                      issues.append(dict(reason='INVALID_DATE_OR_TIME',row=row,error=str(error)))
+                      continue
+                  stamp=datetime.combine(day,clock,ET)
+                  events.append(dict(code=titles[matched[0]],titleOriginal=matched[0],source='FED_MONTHLY',date=day.isoformat(),scheduledUtc=stamp.astimezone(UTC).isoformat(),scheduledPrague=stamp.astimezone(CZ).isoformat(),verified=False,status='CANDIDATE',url=url))
+              if not times: issues.append(dict(reason='NO_TIMED_ROWS'))
+              return events,issues
+          fixture=['FOMC Meetings','2:00 p.m.','FOMC Minutes','Meeting of December 8-9','30','2:30 p.m.','FOMC Press Conference','9','2:00 p.m.','FOMC Meeting','Two-day meeting','Press Conference','9','Statistical Releases']
+          def tests():
+              month=date(2026,12,1)
+              sample,issues=parse(fixture,month,'TEST')
+              assert len(sample)==3 and not issues
+              assert sample[0]['scheduledPrague']=='2026-12-30T20:00:00+01:00'
+              assert sample[1]['scheduledPrague']=='2026-12-09T20:30:00+01:00'
+              assert sample[2]['scheduledPrague']=='2026-12-09T20:00:00+01:00'
+              mixed=fixture[:-1]+['2:00 p.m.','Beige Book','25','Statistical Releases']
+              rows,issues=parse(mixed,month,'TEST')
+              assert len(rows)==4 and not issues and rows[-1]['code']=='FED_BEIGE_BOOK'
+              mixed=fixture[:-1]+['2:00 p.m.','Unknown event','25','Statistical Releases']
+              rows,issues=parse(mixed,month,'TEST')
+              assert len(rows)==3 and len(issues)==1
+              rows,issues=parse(fixture[:-1]+['2:00 p.m.','Beige Book','32','Statistical Releases'],month,'TEST')
+              assert len(rows)==3 and issues[0]['reason']=='INVALID_DATE_OR_TIME'
+              rows,issues=parse(['FOMC Meetings','Statistical Releases'],month,'TEST')
+              assert not rows and issues[0]['reason']=='NO_TIMED_ROWS'
+              assert http_status(404,True)=='FUTURE_MONTH_UNAVAILABLE'
+              assert http_status(404,False)=='UNVERIFIED'
+              assert http_status(503,True)=='UNVERIFIED'
+              print('SELF TESTS: 11/11 PASS')
+
+          def http_status(status,future):
+              return 'FUTURE_MONTH_UNAVAILABLE' if status==404 and future else 'UNVERIFIED'
+
+          tests()
+          events=[]; diagnostics=[]; month=start.replace(day=1)
+          while month<=end:
+              url='https://www.federalreserve.gov/newsevents/'+month.strftime('%Y-%B').lower()+'.htm'
+              try:
+                  req=Request(url,headers={'User-Agent':'TRADING-PRO-DataLab/2.7'})
+                  with urlopen(req,timeout=15) as response: raw=response.read(5000001)
+                  if len(raw)>5000000: raise ValueError('Response too large')
+                  p=Parser(); p.feed(raw.decode('utf-8'))
+                  rows,issues=parse(p.parts,month,url)
+                  events.extend(e for e in rows if start<=date.fromisoformat(e['date'])<=end)
+                  diagnostics.append(dict(url=url,status='PARTIAL_UNVERIFIED' if issues and rows else 'UNVERIFIED' if issues or not rows else 'CANDIDATES_FOUND',count=len(rows),issues=issues))
+              except HTTPError as e:
+                  diagnostics.append(dict(url=url,status=http_status(e.code,month>now.astimezone(CZ).date().replace(day=1)),httpStatus=e.code,error=str(e)))
+              except Exception as e: diagnostics.append(dict(url=url,status='UNVERIFIED',error=str(e)))
+              month=(month.replace(day=28)+timedelta(days=4)).replace(day=1)
+          events.sort(key=lambda e:e['scheduledUtc'])
+          print('===== DATA LAB 07.1.1 RESULTS =====')
+          print(json.dumps(dict(events=events,diagnostics=diagnostics,coverage="UNVERIFIED",calendarVerified=False,newsLockReady=False),indent=2))
+          print('NEWS LOCK: NOT READY')
+          PY
