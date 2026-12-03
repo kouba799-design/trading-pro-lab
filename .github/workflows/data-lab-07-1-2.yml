@@ -1,0 +1,117 @@
+name: DATA LAB 07.1.2 - FED Structure Parser
+"on":
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fed-calendar-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Run FED Structure Parser
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, re
+          from datetime import datetime, timedelta, date
+          from zoneinfo import ZoneInfo
+          from urllib.request import Request, urlopen
+          from urllib.error import HTTPError
+          from html.parser import HTMLParser
+          ET=ZoneInfo('America/New_York'); CZ=ZoneInfo('Europe/Prague'); UTC=ZoneInfo('UTC')
+          now=datetime.now(UTC); today=now.astimezone(CZ).date()
+          start=today-timedelta(days=7); end=start+timedelta(days=37)
+          titles={'FOMC Meeting':('FOMC_DECISION','Rozhodnutí FOMC'), 'FOMC Press Conference':('FOMC_PRESS','Tisková konference Fedu'), 'FOMC Minutes':('FOMC_MINUTES','Zápis FOMC'), 'Beige Book':('FED_BEIGE_BOOK','Béžová kniha Fedu')}
+          clock_re=re.compile(r'\d{1,2}:\d{2}\s*[ap]\.?m\.?',re.I)
+          class Parser(HTMLParser):
+              def __init__(self):
+                  super().__init__(); self.sections=[]; self.heading=None; self.hidden=0
+              def handle_starttag(self,tag,attrs):
+                  if tag in ('script','style'): self.hidden+=1
+                  if tag=='h4': self.heading=[]
+              def handle_endtag(self,tag):
+                  if tag in ('script','style'): self.hidden=max(0,self.hidden-1)
+                  if tag=='h4' and self.heading is not None:
+                      self.sections.append((' '.join(self.heading),[])); self.heading=None
+              def handle_data(self,data):
+                  s=' '.join(data.split())
+                  if self.hidden or not s: return
+                  if self.heading is not None: self.heading.append(s)
+                  elif self.sections: self.sections[-1][1].append(s)
+          def parse(raw,month,url):
+              p=Parser(); p.feed(raw); p.close()
+              expected=month.strftime('%B %Y')
+              if expected not in [h for h,_ in p.sections]: raise ValueError('Month heading missing')
+              events=[]; issues=[]; seen=set(); sections=[]
+              for heading,parts in p.sections:
+                  if heading not in ('FOMC Meetings','Beige Book'): continue
+                  sections.append(heading)
+                  # Heading boundaries prevent the November cross-section collision.
+                  indices=[i for i,s in enumerate(parts) if clock_re.fullmatch(s)]
+                  if not indices:
+                      issues.append({'reason':'NO_TIMED_ROWS','section':heading}); continue
+                  prefix=[s for s in parts[:indices[0]] if s not in ('Time:','Release Date(s):')]
+                  if prefix: issues.append({'reason':'UNPARSED_PREFIX','section':heading,'row':prefix})
+                  for k,i in enumerate(indices):
+                      row=parts[i:indices[k+1] if k+1<len(indices) else len(parts)]
+                      names=[s for s in row if s in titles]; days=[s for s in row if re.fullmatch(r'\d{1,2}',s)]
+                      try:
+                          if len(names)!=1 or len(days)!=1: raise ValueError('Ambiguous row')
+                          name=names[0]
+                          if (heading=='Beige Book')!=(name=='Beige Book'): raise ValueError('Wrong section')
+                          day=month.replace(day=int(days[0])); clock=datetime.strptime(row[0].replace('.','').upper(),'%I:%M %p').time()
+                          stamp=datetime.combine(day,clock,ET); code,cs=titles[name]; key=(code,day)
+                          if key in seen: raise ValueError('Duplicate event')
+                          seen.add(key)
+                          events.append(dict(code=code,titleOriginal=name,titleCs=cs,source='FED_MONTHLY',date=day.isoformat(),currency='USD',scheduledUtc=stamp.astimezone(UTC).isoformat(),scheduledPrague=stamp.astimezone(CZ).isoformat(),verified=False,status='CANDIDATE',url=url))
+                      except ValueError as exc: issues.append(dict(reason=str(exc),section=heading,row=row))
+              if not sections: issues.append(dict(reason='TARGET_SECTIONS_MISSING'))
+              return events,issues,sections
+          
+          def http_status(code,future):
+              return 'FUTURE_MONTH_UNAVAILABLE' if code==404 and future else 'UNVERIFIED'
+          
+          def tests():
+              # Synthetic HTML fixtures based on visible FED headings and observed log rows.
+              nov='<h4>November 2026</h4><h4>FOMC Meetings</h4><h6>Time:</h6><h6>Release Date(s):</h6><div>2:00 p.m.</div><div>FOMC Minutes</div><div>Meeting of October 27-28</div><div>18</div><h4>Beige Book</h4><h6>Time:</h6><h6>Release Date(s):</h6><div>2:00 p.m.</div><div>Beige Book</div><div>25</div><h4>Statistical Releases</h4><div>2:00 p.m.</div><div>Other release</div><div>25</div>'
+              dec='<h4>December 2026</h4><h4>FOMC Meetings</h4><div>2:00 p.m.</div><div>FOMC Minutes</div><div>30</div><div>2:30 p.m.</div><a>FOMC Press Conference</a><div>9</div><div>2:00 p.m.</div><div>FOMC Meeting</div><div>Press Conference</div><div>9</div><h4>Statistical Releases</h4>'
+              a,b,c=parse(nov,date(2026,11,1),'TEST')
+              assert len(a)==2 and not b and len(c)==2
+              assert a[0]['code']=='FOMC_MINUTES' and a[0]['date']=='2026-11-18'
+              assert a[1]['code']=='FED_BEIGE_BOOK' and a[1]['scheduledPrague']=='2026-11-25T20:00:00+01:00'
+              a,b,c=parse(dec,date(2026,12,1),'TEST')
+              assert len(a)==3 and not b
+              assert a[0]['scheduledPrague']=='2026-12-30T20:00:00+01:00'
+              assert a[1]['scheduledPrague']=='2026-12-09T20:30:00+01:00'
+              assert a[2]['scheduledPrague']=='2026-12-09T20:00:00+01:00'
+              a,b,c=parse(dec.replace('FOMC Minutes','Unknown event'),date(2026,12,1),'TEST')
+              assert len(a)==2 and len(b)==1
+              a,b,c=parse(dec.replace('<div>30</div>','<div>32</div>'),date(2026,12,1),'TEST')
+              assert len(a)==2 and len(b)==1
+              assert http_status(404,True)=='FUTURE_MONTH_UNAVAILABLE'
+              assert http_status(404,False)=='UNVERIFIED'
+              assert http_status(503,True)=='UNVERIFIED'
+              print('SELF TESTS: 12/12 PASS')
+          
+          def main():
+              tests(); events=[]; diagnostics=[]; month=start.replace(day=1)
+              while month<=end:
+                  url='https://www.federalreserve.gov/newsevents/'+month.strftime('%Y-%B').lower()+'.htm'
+                  try:
+                      req=Request(url,headers={'User-Agent':'TRADING-PRO-DataLab/2.7'})
+                      with urlopen(req,timeout=15) as response: raw=response.read(5000001)
+                      if len(raw)>5000000: raise ValueError('Response too large')
+                      rows,issues,sections=parse(raw.decode('utf-8'),month,url)
+                      selected=[e for e in rows if start<=date.fromisoformat(e['date'])<=end]
+                      events.extend(selected)
+                      diagnostics.append(dict(url=url,status='PARTIAL_UNVERIFIED' if issues and rows else 'UNVERIFIED' if issues else 'CANDIDATES_FOUND',count=len(rows),inWindow=len(selected),sections=sections,issues=issues,parsedEvents=rows))
+                  except HTTPError as e:
+                      diagnostics.append(dict(url=url,status=http_status(e.code,month>today.replace(day=1)),httpStatus=e.code,error=str(e)))
+                  except Exception as e: diagnostics.append(dict(url=url,status='UNVERIFIED',error=str(e)))
+                  month=(month.replace(day=28)+timedelta(days=4)).replace(day=1)
+              events.sort(key=lambda e:e['scheduledUtc'])
+              print('===== DATA LAB 07.1.2 RESULTS =====')
+              print(json.dumps(dict(dateFrom=start.isoformat(),dateTo=end.isoformat(),events=events,diagnostics=diagnostics,coverage='UNVERIFIED',calendarVerified=False,newsLockReady=False),ensure_ascii=False,indent=2))
+              print('NEWS LOCK: NOT READY')
+          if __name__=='__main__': main()
+          PY
