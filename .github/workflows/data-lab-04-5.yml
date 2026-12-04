@@ -1,3 +1,4 @@
+# Revision 04.5.2 - FRED date-header hotfix; retain 04.5 interface and path.
 name: DATA LAB 04.5 - Master Data Engine
 "on":
   workflow_dispatch:
@@ -123,7 +124,11 @@ jobs:
                   if len(row) == 1:
                       day = None
                       try:
-                          day = datetime.strptime(row[0],"%A %B %d, %Y").date()
+                          header = re.sub(r"\s+Updated\s*$", "", row[0], flags=re.I)
+                          parsed_day = datetime.strptime(header,"%A %B %d, %Y").date()
+                          if parsed_day.strftime("%A").lower() != header.split()[0].lower():
+                              raise ValueError("Weekday mismatch")
+                          day = parsed_day
                       except ValueError:
                           pass
                   elif len(row)==2 and row[1]==marker:
@@ -133,7 +138,7 @@ jobs:
                       if start <= day <= end:
                           stamp = datetime.combine(day,clock,CT)
                           events.append(event("FRED",code,title,day,stamp,url,"SOURCE_TIME"))
-              return events
+              return dedup(events)
 
           def bea(payload, code, key, title):
               values = payload[key]["release_dates"]
@@ -315,8 +320,75 @@ jobs:
 
               print("SELF TESTS: 10/10 PASS")
 
+          def fred_regression_tests():
+              # Fixed, hypothetical fixtures: never use the live clock or network here.
+              import unittest
+              from unittest.mock import patch
+              from html import escape
+
+              header = "Friday December 04, 2026"
+              marker = "Employment Situation"
+              tz = "All times are US Central Time."
+              target = ["7:30 am", marker]
+
+              def fixture(rows, timezone_text=tz):
+                  return "<p>" + escape(timezone_text) + "</p><table>" + "".join(
+                      "<tr>" + "".join("<td>" + escape(cell) + "</td>" for cell in row) + "</tr>"
+                      for row in rows) + "</table>"
+
+              def read(rows, code="NFP", name=marker, timezone_text=tz):
+                  return fred(fixture(rows,timezone_text),code,name,"Test","fixture")
+
+              class Cases(unittest.TestCase):
+                  def test_plain(self):
+                      e = read([[header],target])[0]
+                      self.assertEqual(e["date"],"2026-12-04")
+                      self.assertEqual(e["scheduledUtc"],"2026-12-04T13:30:00+00:00")
+                      self.assertEqual(e["scheduledPrague"],"2026-12-04T14:30:00+01:00")
+                      self.assertEqual(e["status"],"CANDIDATE")
+                      self.assertIs(e["verified"],False)
+                  def test_updated(self):
+                      self.assertEqual(read([[header+" Updated"],target]),read([[header],target]))
+                  def test_unknown_suffix(self):
+                      with self.assertRaisesRegex(ValueError,"Missing release date"):
+                          read([[header+" Unknown"],target])
+                  def test_missing_header(self):
+                      with self.assertRaisesRegex(ValueError,"Missing release date"):
+                          read([target])
+                  def test_no_carry(self):
+                      with self.assertRaisesRegex(ValueError,"Missing release date"):
+                          read([[header],["Unknown header"],target])
+                  def test_wrong_weekday(self):
+                      with self.assertRaisesRegex(ValueError,"Missing release date"):
+                          read([["Thursday December 04, 2026 Updated"],target])
+                  def test_missing_timezone(self):
+                      with self.assertRaisesRegex(ValueError,"FRED timezone missing"):
+                          read([[header],target],timezone_text="")
+                  def test_conflicting_time(self):
+                      with self.assertRaisesRegex(ValueError,"Conflicting event"):
+                          read([[header],target,["8:30 am",marker]])
+                  def test_html_badge(self):
+                      raw = "<p>"+tz+"</p><table><tr><th>"+header+" <span>Updated</span></th></tr><tr><td>7:30 am</td><td>"+marker+"</td></tr></table>"
+                      self.assertEqual(fred(raw,"NFP",marker,"Test","fixture"),read([[header],target]))
+                  def test_cpi(self):
+                      self.assertEqual(read([["Thursday December 10, 2026 Updated"],["7:30 am","Consumer Price Index"]],"CPI","Consumer Price Index")[0]["code"],"CPI")
+                  def test_ppi(self):
+                      self.assertEqual(read([["Tuesday December 15, 2026 Updated"],["7:30 am","Producer Price Index"]],"PPI","Producer Price Index")[0]["code"],"PPI")
+                  def test_outside_window(self):
+                      self.assertEqual(read([["Friday November 20, 2026 Updated"],target]),[])
+                  def test_identical_duplicate(self):
+                      self.assertEqual(read([[header],target,target]),read([[header],target]))
+
+              with patch.dict(globals(),{"start":date(2026,11,27),"end":date(2027,1,3)}):
+                  suite = unittest.defaultTestLoader.loadTestsFromTestCase(Cases)
+                  result = unittest.TextTestRunner(verbosity=2).run(suite)
+              if not result.wasSuccessful():
+                  raise AssertionError("FRED parser regression failed")
+              print(f"FRED PARSER REGRESSION: {result.testsRun}/{result.testsRun} PASS")
+
           def main():
               tests()
+              fred_regression_tests()
               specs = [
                   ("CPI",10,"Consumer Price Index","Spotřebitelská inflace"),
                   ("NFP",50,"Employment Situation","Zaměstnanost USA"),
