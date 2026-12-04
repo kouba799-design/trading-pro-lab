@@ -1,0 +1,570 @@
+name: DATA LAB 07.4.4 - EIA Calendar Verification
+'on':
+  workflow_dispatch: null
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - name: Install parser
+      run: python -m pip install beautifulsoup4==4.13.4
+    - name: Restore latest 07.4.1 snapshot (read only)
+      id: restore
+      env:
+        GH_TOKEN: ${{ github.token }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p input-741
+        id=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=trading-pro-calendar-snapshot-741&per_page=100" --jq '.artifacts[] | select(.expired == false) | [.id,.created_at] | @tsv' | sort -k2,2r | awk 'NR==1 {print $1}')
+        test -n "$id"
+        gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${id}/zip" > /tmp/snapshot741.zip
+        python - <<'RESTORE'
+        import zipfile
+        from pathlib import Path
+        with zipfile.ZipFile('/tmp/snapshot741.zip') as z:
+            info=z.getinfo('calendar-snapshot.json')
+            if info.file_size>10000000: raise ValueError('Snapshot too large')
+            Path('input-741/calendar-snapshot.json').write_bytes(z.read(info))
+        RESTORE
+        echo "artifact_id=$id" >> "$GITHUB_OUTPUT"
+    - name: Build 07.4.2 engine and run regression tests
+      if: ${{ always() }}
+      shell: bash
+      run: |
+        cat > /tmp/engine742.py <<'PYTHON'
+        import json, re, os, hashlib, unittest
+        from datetime import datetime, date, timedelta, timezone
+        from pathlib import Path
+        from zoneinfo import ZoneInfo
+        from urllib.request import Request, urlopen
+        from bs4 import BeautifulSoup
+        ET=ZoneInfo('America/New_York')
+        URLS={'BLS':'https://www.bls.gov/schedule/{year}/{month:02d}_sched_list.htm','BEA':'https://www.bea.gov/news/schedule','BEA_NEXT':'https://bea.gov/news/schedule/next-year','EIA':'https://www.eia.gov/petroleum/supply/weekly/schedule.php','ISM':'https://www.ismworld.org/supply-management-news-and-reports/reports/rob-report-calendar'}
+        MONTH=r'(?:January|February|March|April|May|June|July|August|September|October|November|December)'
+        def parse_date(s):
+            m=re.search(rf'{MONTH}\s+\d{{1,2}},?\s+\d{{4}}',s,re.I)
+            if not m: raise ValueError('missing explicit date')
+            return datetime.strptime(m.group().replace(',',''),'%B %d %Y').date()
+        def clock(s):
+            m=re.search(r'\b(\d{1,2}:\d{2})\s*([ap])\.?m\.?',s,re.I)
+            if not m: raise ValueError('missing time')
+            return datetime.strptime(m[1]+' '+m[2].upper()+'M','%I:%M %p').time()
+        def stamp(d,t): return datetime.combine(d,clock(t),ET).isoformat()
+        def kind(s):
+            s=re.sub(r'[^a-z0-9 ]',' ',str(s).lower()); s=' '.join(s.split())
+            for k,p in [('ISM_SERVICES',r'ism.*(?:services|non manufacturing)|services.*ism'),('ISM_MFG',r'ism.*manufacturing|manufacturing.*ism'),('EIA_WPSR',r'weekly petroleum status|crude oil inventor|crude oil stock'),('NFP',r'employment situation|nonfarm payroll|non farm payroll|^nfp$'),('CPI',r'consumer price index|^cpi$'),('PPI',r'producer price index|^ppi$'),('JOLTS',r'job openings and labor turnover|jolts'),('TRADE',r'u s international trade in goods and services|international trade in goods and services'),('PCE',r'personal income and outlays|^pce$|^core pce$'),('GDP',r'^gross domestic product|^gdp(?:$| \badvance| \bsecond| \bthird)')]:
+                if re.search(p,s): return k
+            return None
+
+        def rows(html):
+            return [[c.get_text(' ',strip=True) for c in r.find_all(['td','th'],recursive=False)] for r in BeautifulSoup(html,'html.parser').find_all('tr')]
+        def record(k,d,t,source,url,evidence):
+            return dict(kind=k,date=d.isoformat(),time=stamp(d,t),source=source,url=url,evidence=evidence)
+        def parse_bls(html,url):
+            out=[]
+            for r in rows(html):
+                if len(r)<3: continue
+                k=kind(r[2])
+                if k not in {'NFP','CPI','PPI','JOLTS'}: continue
+                try: out.append(record(k,parse_date(r[0]),r[1],'BLS',url,r))
+                except ValueError: continue
+            if not out: raise ValueError('no BLS rows recognized')
+            return out
+
+        def parse_ism(html,url):
+            out=[]
+            header=False
+            for r in rows(html):
+                if len(r)==3 and 'manufacturing' in r[1].lower() and 'services' in r[2].lower():
+                    header=True; continue
+                if not header or len(r)!=3 or not re.fullmatch(MONTH+r'\s+\d{4}',r[0],re.I): continue
+                for k,cell in zip(('ISM_MFG','ISM_SERVICES'),r[1:]):
+                    m=re.fullmatch(r'\s*(\d{1,2})\s*\**\s*',cell)
+                    if m:
+                        d=datetime.strptime(r[0]+' '+m[1],'%B %Y %d').date()
+                        out.append(dict(kind=k,date=d.isoformat(),time=None,source='ISM',url=url,evidence=r))
+            if not out: raise ValueError('no explicit ISM dates recognized')
+            return out
+
+        def parse_eia(html,url,start,end):
+            text=' '.join(BeautifulSoup(html,'html.parser').stripped_strings).lower()
+            if not all(x in text for x in ('standard release time','10:30','wednesday','following exceptions')): raise ValueError('standard schedule not recognized')
+            exceptions={}
+            for r in rows(html):
+                if len(r)<5: continue
+                try:
+                    week=parse_date(r[0]); alternate=parse_date(r[1]); clock(r[3])
+                except ValueError: continue
+                if week.weekday()!=4 or alternate.strftime('%A').lower()!=r[2].lower(): raise ValueError('EIA weekday mismatch')
+                if week in exceptions: raise ValueError('duplicate EIA exception')
+                exceptions[week]=(alternate,r[3],r)
+            if not exceptions: raise ValueError('exception table not recognized')
+            # Absence of an exception is not proof in a holiday week or an unpublished year.
+            out=[]
+            d=start-timedelta(days=10)
+            while d<=end+timedelta(days=7):
+                if d.weekday()==4:
+                    if d in exceptions:
+                        alt,t,r=exceptions[d]; out.append(record('EIA_WPSR',alt,t,'EIA',url,r))
+                    else:
+                        normal=d+timedelta(days=5)
+                        if start<=normal<=end:
+                            r=record('EIA_WPSR',normal,'10:30 AM','EIA',url,['standard rule; no explicit weekly confirmation']); r['ruleOnly']=True; out.append(r)
+                d+=timedelta(days=1)
+            return out
+
+        def parse_bea(html,url,year):
+            out=[]
+            for r in rows(html):
+                if len(r)<3: continue
+                k=next((kind(x) for x in r[1:] if kind(x) in {'PCE','GDP','TRADE'}),None)
+                if not k: continue
+                m=re.search(rf'{MONTH}\s+\d{{1,2}}',r[0],re.I)
+                if not m: continue
+                explicit=re.search(rf'{MONTH}\s+\d{{1,2}},?\s+(20\d{{2}})',r[0],re.I)
+                if explicit and int(explicit[1])!=year: continue
+                try: out.append(record(k,parse_date(m.group()+' '+str(year)),r[0],'BEA',url,r))
+                except ValueError: continue
+            if not out: raise ValueError('no BEA rows recognized')
+            return out
+
+        def event_fields(e):
+            k=e.get('code'); title=e.get('titleCs'); d=date.fromisoformat(e['date'])
+            if not isinstance(k,str) or not title or e.get('currency')!='USD': raise ValueError('invalid event metadata')
+            raw=e.get('scheduledUtc'); t=None
+            if raw:
+                t=datetime.fromisoformat(raw.replace('Z','+00:00'))
+                local=datetime.fromisoformat(e['scheduledPrague'])
+                if t.utcoffset()!=timedelta(0) or local.utcoffset() is None or local!=t or local.utcoffset()!=t.astimezone(ZoneInfo('Europe/Prague')).utcoffset() or t.astimezone(ET).date()!=d:
+                    raise ValueError('inconsistent event timestamp')
+            elif e.get('scheduledPrague'): raise ValueError('missing UTC time')
+            return title,k,d,t
+
+        PRIMARY={'CPI':'BLS','NFP':'BLS','PPI':'BLS','JOLTS':'BLS','GDP':'BEA','PCE':'BEA','TRADE':'BEA','EIA_WPSR':'EIA','ISM_MFG':'ISM','ISM_SERVICES':'ISM'}
+        def verify(e,records):
+            result=dict(event=e,status='PRELIMINARY',reason='NO_PRIMARY_MATCH',primaryCandidates=[])
+            try: title,k,d,t=event_fields(e)
+            except (ValueError,TypeError,KeyError,AttributeError) as exc:
+                return dict(result,status='UNTRUSTED',reason='INVALID_EVENT',error=str(exc))
+            result['kind']=k
+            if k not in PRIMARY: return dict(result,reason='PRIMARY_ADAPTER_NOT_IMPLEMENTED')
+            exact=[r for r in records if r['kind']==k and r['source']==PRIMARY[k] and r['date']==str(d)]
+            result['primaryCandidates']=exact
+            times={datetime.fromisoformat(r['time']) for r in exact if r.get('time')}
+            if len(times)>1: return dict(result,status='UNTRUSTED',reason='PRIMARY_CONFLICT')
+            if not exact: return result
+            if any(r.get('ruleOnly') for r in exact): return dict(result,reason='EIA_STANDARD_RULE_ONLY')
+            if not times or t is None: return dict(result,reason='DATE_MATCH_TIME_UNVERIFIED')
+            if t not in times: return dict(result,status='UNTRUSTED',reason='TIME_MISMATCH')
+            if e.get('source')=='EIA': return dict(result,reason='SAME_PUBLISHER_EXCEPTION_MATCH')
+            return dict(result,status='VERIFIED',reason='PRIMARY_DATE_TIME_MATCH')
+
+        def fetch(url):
+            req=Request(url,headers={'User-Agent':'TradingProCalendarDiagnostic/0.742 (public schedule verification)','Accept':'text/html'})
+            with urlopen(req,timeout=25) as f:
+                from urllib.parse import urlsplit
+                target=urlsplit(f.geturl()); origin=urlsplit(url)
+                if target.scheme!='https' or target.hostname.removeprefix('www.')!=origin.hostname.removeprefix('www.') or re.search(r'login|sso|sign.?in',target.path,re.I): raise ValueError('unexpected redirect or login required')
+                body=f.read(4_000_001)
+            if len(body)>4_000_000: raise ValueError('response too large')
+            return body.decode('utf-8',errors='replace'),hashlib.sha256(body).hexdigest()
+
+        def main():
+            out=Path('verification-742'); out.mkdir(exist_ok=True)
+            report=dict(lab='07.4.2',mode='DIAGNOSTIC_ONLY',checkedAt=datetime.now(timezone.utc).isoformat(),calendarVerified=False,newsLockReady=False,sourceChecks=[],events=[],annualMeetingsStatus='NOT_VERIFIED')
+            try:
+                snapshots=[]
+                for p in Path('input-741').rglob('*.json'):
+                    try:
+                        x=json.loads(p.read_text());
+                        if isinstance(x,dict) and isinstance(x.get('events'),list) and 'dateFrom' in x and 'dateTo' in x: snapshots.append((p,x))
+                    except (ValueError,OSError): pass
+                if len(snapshots)!=1: raise ValueError(f'expected one snapshot, found {len(snapshots)}')
+                p,s=snapshots[0]; start=date.fromisoformat(s['dateFrom']); end=date.fromisoformat(s['dateTo'])
+                if not 0<=(end-start).days<=366: raise ValueError('invalid snapshot range')
+                report['snapshot']={'file':str(p),'sha256':hashlib.sha256(p.read_bytes()).hexdigest(),'dateFrom':str(start),'dateTo':str(end),'generatedAt':s.get('generatedAt'),'artifactId':os.getenv('ARTIFACT_ID')}
+                records=[]
+                def collect(name,url,parser):
+                    try:
+                        html,digest=fetch(url); rec=parser(html,url); records.extend(rec); report['sourceChecks'].append(dict(source=name,url=url,state='PARSED',sha256=digest,count=len(rec)))
+                    except Exception as exc: report['sourceChecks'].append(dict(source=name,url=url,state='FAILED',error=str(exc)))
+                d=start.replace(day=1)
+                while d<=end:
+                    collect('BLS',URLS['BLS'].format(year=d.year,month=d.month),parse_bls)
+                    d=(d.replace(day=28)+timedelta(days=4)).replace(day=1)
+                today=datetime.now(ET).date()
+                for year in range(start.year,end.year+1):
+                    if year in (today.year,today.year+1): collect('BEA',URLS['BEA' if year==today.year else 'BEA_NEXT'],lambda h,u,y=year:parse_bea(h,u,y))
+                collect('EIA',URLS['EIA'],lambda h,u:parse_eia(h,u,start,end))
+                collect('ISM',URLS['ISM'],parse_ism)
+                age=(datetime.now(timezone.utc)-datetime.fromisoformat(s['generatedAt'])).total_seconds()
+                report['snapshot']['ageSeconds']=round(age,2)
+                report['snapshot']['fresh']=0<=age<=1800
+                if s.get('lab')!='07.3' or s.get('calendarVerified') is not False or s.get('newsLockReady') is not False: raise ValueError('unsafe snapshot')
+                keys=[(e['code'],e['date']) for e in s['events']]
+                if not keys or len(keys)!=len(set(keys)): raise ValueError('empty or duplicate snapshot')
+                report['events']=[verify(e,records) if isinstance(e,dict) else dict(event=e,status='UNTRUSTED',reason='INVALID_EVENT') for e in s['events']]
+                if not report['snapshot']['fresh']:
+                    for e in report['events']:
+                        if e['status']=='VERIFIED': e.update(status='PRELIMINARY',reason='STALE_SNAPSHOT')
+                report['primaryRecords']=records
+                report['eventSummary']=[dict(code=e.get('kind'),date=e['event'].get('date'),status=e['status'],reason=e['reason']) for e in report['events']]
+                report['counts']={k:sum(e['status']==k for e in report['events']) for k in ('VERIFIED','PRELIMINARY','UNTRUSTED')}
+                report['state']='DIAGNOSTIC_COMPLETE'
+            except Exception as exc: report.update(state='BLOCKED',error=str(exc))
+            (out/'report.json').write_text(json.dumps(report,indent=2,ensure_ascii=False))
+            print('===== DATA LAB 07.4.2 RESULTS ====='); print(json.dumps({k:v for k,v in report.items() if k not in ('events','primaryRecords')},indent=2)); print('NEWS LOCK: NOT READY')
+            if report['state']=='BLOCKED': raise SystemExit(1)
+
+        class Tests(unittest.TestCase):
+            def setUp(self):
+                self.e=dict(code='NFP',titleCs='Zaměstnanost USA',currency='USD',source='FRED',date='2026-12-04',scheduledUtc='2026-12-04T13:30:00+00:00',scheduledPrague='2026-12-04T14:30:00+01:00')
+                self.r=parse_bls('<table><tr><td>Friday, December 4, 2026</td><td>08:30 AM</td><td>Employment Situation for November 2026</td></tr></table>','test')
+            def test_match(self): self.assertEqual(verify(self.e,self.r)['status'],'VERIFIED')
+            def test_time_mismatch(self): self.assertEqual(verify(dict(self.e,scheduledUtc='2026-12-04T14:30:00+00:00',scheduledPrague='2026-12-04T15:30:00+01:00'),self.r)['status'],'UNTRUSTED')
+            def test_date_only(self): self.assertEqual(verify(dict(self.e,scheduledUtc=None,scheduledPrague=None),self.r)['status'],'PRELIMINARY')
+            def test_no_match(self): self.assertEqual(verify(self.e,[])['status'],'PRELIMINARY')
+            def test_wrong_local(self): self.assertEqual(verify(dict(self.e,scheduledPrague='2026-12-04T15:30:00+01:00'),self.r)['status'],'UNTRUSTED')
+            def test_conflict(self): self.assertEqual(verify(self.e,self.r+[dict(self.r[0],time='2026-12-04T09:30:00-05:00')])['reason'],'PRIMARY_CONFLICT')
+            def test_unsupported(self): self.assertEqual(verify(dict(self.e,code='ADP'),[])['reason'],'PRIMARY_ADAPTER_NOT_IMPLEMENTED')
+            def test_bea(self):
+                r=parse_bea('<table><tr><td>December 23 8:30 AM</td><td>News</td><td>Personal Income and Outlays</td></tr></table>','test',2026)
+                self.assertEqual(r[0]['kind'],'PCE')
+            def test_ism(self):
+                r=parse_ism('<table><tr><th>Month</th><th>Manufacturing</th><th>Services</th></tr><tr><td>July 2026</td><td>1</td><td>6**</td></tr></table>','test')
+                self.assertEqual(r[1]['date'],'2026-07-06'); self.assertIsNone(r[1]['time'])
+            def test_eia_rule(self):
+                r=[dict(self.r[0],kind='EIA_WPSR',source='EIA',ruleOnly=True)]
+                self.assertEqual(verify(dict(self.e,code='EIA_WPSR',source='EIA'),r)['reason'],'EIA_STANDARD_RULE_ONLY')
+            def test_eia_exception(self):
+                r=[dict(self.r[0],kind='EIA_WPSR',source='EIA')]
+                self.assertEqual(verify(dict(self.e,code='EIA_WPSR',source='EIA'),r)['reason'],'SAME_PUBLISHER_EXCEPTION_MATCH')
+        if __name__=='__main__':
+            import sys
+            if '--test' in sys.argv: unittest.main(argv=[sys.argv[0]])
+            else: main()
+        PYTHON
+        python /tmp/engine742.py --test
+    - name: Run baseline 07.4.2 verification on same snapshot
+      if: ${{ !cancelled() && success() }}
+      env:
+        ARTIFACT_ID: ${{ steps.restore.outputs.artifact_id }}
+      run: python /tmp/engine742.py
+    - name: Build FED engine and run internal tests
+      shell: bash
+      run: |
+        cat > /tmp/engine743.py <<'PYTHON'
+        import json, re, hashlib, unittest, os
+        from datetime import datetime, date, timedelta, timezone
+        from pathlib import Path
+        from zoneinfo import ZoneInfo
+        from urllib.request import Request, urlopen
+        from urllib.parse import urlsplit
+        from bs4 import BeautifulSoup
+        ET=ZoneInfo('America/New_York'); CZ=ZoneInfo('Europe/Prague')
+        BASE='https://www.federalreserve.gov'
+        ANNUAL=BASE+'/monetarypolicy/fomccalendars.htm'
+        MONTHS=list(__import__('calendar').month_name)[1:]
+        M='|'.join(MONTHS)
+        KINDS={'FOMC Meeting':'FOMC_DECISION','FOMC Press Conference':'FOMC_PRESS','FOMC Minutes':'FOMC_MINUTES'}
+        TIME=r'\d{1,2}:\d{2}\s*[ap]\.?m\.?'
+
+        def tokens(html):
+            soup=BeautifulSoup(html,'html.parser')
+            for t in soup(['script','style','noscript']): t.decompose()
+            return [' '.join(x.split()) for x in soup.stripped_strings if x.strip()]
+
+        def fetch(url):
+            with urlopen(Request(url,headers={'User-Agent':'TradingProCalendarDiagnostic/0.743','Accept':'text/html'}),timeout=25) as f:
+                u=urlsplit(f.geturl())
+                if u.scheme!='https' or u.hostname!='www.federalreserve.gov' or u.path!=urlsplit(url).path: raise ValueError('unexpected redirect')
+                body=f.read(4_000_001)
+            if len(body)>4_000_000: raise ValueError('response too large')
+            return body.decode('utf-8','replace'),hashlib.sha256(body).hexdigest()
+
+        def monthly(html,y,m):
+            ts=tokens(html)
+            if f'{MONTHS[m-1]} {y}' not in ts: raise ValueError('month heading missing')
+            starts=[i for i,t in enumerate(ts) if t=='FOMC Meetings']
+            if len(starts)!=1: raise ValueError('FOMC section missing or ambiguous')
+            section=[]
+            for t in ts[starts[0]+1:]:
+                if t in {'Statistical Releases','Other','Speeches','Testimony','Conferences','Meetings','Other Events','Last Update:'}: break
+                section.append(t)
+            out=[]
+            for i,t in enumerate(section):
+                if t not in KINDS: continue
+                if i==0 or not re.fullmatch(TIME,section[i-1],re.I): continue
+                tail=[]
+                for v in section[i+1:]:
+                    if re.fullmatch(TIME,v,re.I) or v in KINDS: break
+                    tail.append(v)
+                days=[int(v) for v in tail if re.fullmatch(r'\d{1,2}',v)]
+                if len(days)!=1: continue
+                d=date(y,m,days[0]); clock=datetime.strptime(section[i-1].replace('.','').upper(),'%I:%M %p').time()
+                out.append(dict(code=KINDS[t],date=d.isoformat(),utc=datetime.combine(d,clock,ET).astimezone(timezone.utc).isoformat(),evidence=[section[i-1],t]+tail))
+            if not out: raise ValueError('no explicit FOMC rows')
+            return out
+
+        def annual(html,year):
+            ts=tokens(html); heading=f'{year} FOMC Meetings'
+            if ts.count(heading)!=1: raise ValueError('annual heading missing or ambiguous')
+            section=[]
+            for t in ts[ts.index(heading)+1:]:
+                if re.fullmatch(r'\d{4} FOMC Meetings',t): break
+                section.append(t)
+            result=[]
+            for i,t in enumerate(section[:-1]):
+                if not re.fullmatch(rf'(?:{M})(?:/{M})?',t): continue
+                raw=section[i+1].replace('–','-').replace('—','-').strip().rstrip('*').strip()
+                match=re.fullmatch(r'(\d{1,2})\s*-\s*(\d{1,2})',raw)
+                if not match: continue
+                mm=t.split('/'); a=date(year,MONTHS.index(mm[0])+1,int(match[1])); b=date(year,MONTHS.index(mm[-1])+1,int(match[2]))
+                if not 0<(b-a).days<=2: raise ValueError('annual range invalid')
+                result.append((a.isoformat(),b.isoformat()))
+            if len(result)!=8 or len(set(result))!=8 or result!=sorted(result): raise ValueError('annual coverage incomplete')
+            return result
+
+        def assess(e,records,meetings,fresh):
+            code=e['code']; d=e['date']; exact=[r for r in records if r['code']==code and r['date']==d]
+            if not fresh: return 'PRELIMINARY','STALE_SNAPSHOT'
+            if not exact: return 'PRELIMINARY','NO_FED_DATE_MATCH'
+            times={datetime.fromisoformat(r['utc']) for r in exact}
+            if len(times)!=1: return 'UNTRUSTED','FED_TIME_CONFLICT'
+            try:
+                utc=datetime.fromisoformat(e['scheduledUtc'].replace('Z','+00:00')); local=datetime.fromisoformat(e['scheduledPrague'])
+                if utc.utcoffset()!=timedelta(0) or local!=utc or local.utcoffset()!=utc.astimezone(CZ).utcoffset() or utc.astimezone(ET).date().isoformat()!=d or e['currency']!='USD': raise ValueError()
+            except (ValueError,TypeError,KeyError,AttributeError): return 'UNTRUSTED','INVALID_EVENT_TIME'
+            if utc not in times: return 'UNTRUSTED','FED_TIME_MISMATCH'
+            if code in ('FOMC_DECISION','FOMC_PRESS') and d not in {b for a,b in meetings}: return 'PRELIMINARY','ANNUAL_DATE_NOT_CORROBORATED'
+            if code=='FOMC_MINUTES' and not any((date.fromisoformat(d)-date.fromisoformat(b)).days==21 for a,b in meetings): return 'PRELIMINARY','MINUTES_MEETING_NOT_CORROBORATED'
+            return 'VERIFIED','FED_OFFICIAL_SCHEDULE_MATCH'
+
+        def main():
+            out=Path('verification-743'); out.mkdir(exist_ok=True)
+            r=dict(lab='07.4.3',mode='DIAGNOSTIC_ONLY',calendarVerified=False,newsLockReady=False,sourceChecks=[],annualMeetingsStatus='NOT_VERIFIED')
+            try:
+                p=Path('input-741/calendar-snapshot.json'); s=json.loads(p.read_bytes()); prev=json.loads(Path('verification-742/report.json').read_bytes())
+                assert prev['state']=='DIAGNOSTIC_COMPLETE' and prev['calendarVerified'] is False and prev['newsLockReady'] is False
+                assert prev['snapshot']['sha256']==hashlib.sha256(p.read_bytes()).hexdigest()
+                assert str(prev['snapshot']['artifactId'])==os.environ['ARTIFACT_ID']
+                assert len(prev['events'])==len(s['events']) and all(a['event']==b for a,b in zip(prev['events'],s['events']))
+                start=date.fromisoformat(s['dateFrom']); end=date.fromisoformat(s['dateTo']); years=range(start.year,end.year+1)
+                records=[]; meetings=[]; annual_by_year={}
+                def collect(url,parser):
+                    try:
+                        h,digest=fetch(url); result=parser(h); r['sourceChecks'].append(dict(url=url,state='PARSED',sha256=digest,count=len(result))); return result
+                    except Exception as exc:
+                        r['sourceChecks'].append(dict(url=url,state='FAILED',error=str(exc))); return []
+                for y in years:
+                    vals=collect(ANNUAL,lambda h:annual(h,y)); annual_by_year[str(y)]=vals; meetings.extend(vals)
+                d=start.replace(day=1)
+                while d<=end:
+                    url=BASE+f'/newsevents/{d.year}-{MONTHS[d.month-1].lower()}.htm'
+                    records.extend(collect(url,lambda h:monthly(h,d.year,d.month)))
+                    d=(d.replace(day=28)+timedelta(days=4)).replace(day=1)
+                r['annualMeetings']=annual_by_year
+                # Snapshot annual schema is not assumed: report raw official dates, compare only explicit start/end pairs.
+                original=s.get('annualMeetings'); pairs=[]
+                if isinstance(original,list):
+                    for item in original:
+                        if isinstance(item,dict):
+                            a=next((item[k] for k in ('startDate','dateStart','meetingStart','start') if isinstance(item.get(k),str)),None)
+                            b=next((item[k] for k in ('endDate','dateEnd','meetingEnd','end') if isinstance(item.get(k),str)),None)
+                            if a and b: pairs.append((a,b))
+                r['annualSnapshotPairs']=pairs
+                if all(len(v)==8 for v in annual_by_year.values()):
+                    r['annualMeetingsStatus']='OFFICIAL_PARSED_SNAPSHOT_COMPARISON_PENDING'
+                    if pairs and len(pairs)==len(meetings):
+                        r['annualMeetingsStatus']='DATES_MATCH' if set(pairs)==set(meetings) else 'DATE_CONFLICT'
+                age=(datetime.now(timezone.utc)-datetime.fromisoformat(s['generatedAt'])).total_seconds(); fresh=0<=age<=1800
+                r['snapshot']=dict(prev['snapshot'],ageSeconds=round(age,2),fresh=fresh)
+                events=[]
+                for old in prev['events']:
+                    e=old['event']; new=dict(old)
+                    if e['code'] in KINDS.values() and old['status']!='UNTRUSTED':
+                        status,reason=assess(e,records,meetings,fresh)
+                        if status=='VERIFIED' and r['annualMeetingsStatus']=='DATE_CONFLICT': status,reason='UNTRUSTED','ANNUAL_DATE_CONFLICT'
+                        new.update(status=status,reason=reason,verificationScope='OFFICIAL_FED_SCHEDULE_NOT_INDEPENDENT_PUBLISHER')
+                    if not fresh and new['status']=='VERIFIED': new.update(status='PRELIMINARY',reason='STALE_SNAPSHOT')
+                    events.append(new)
+                r['events']=events; r['fedRecords']=records
+                r['eventSummary']=[dict(code=x['event']['code'],date=x['event']['date'],status=x['status'],reason=x['reason']) for x in events]
+                r['counts']={k:sum(x['status']==k for x in events) for k in ('VERIFIED','PRELIMINARY','UNTRUSTED')}
+                r['state']='DIAGNOSTIC_COMPLETE'
+            except Exception as exc: r.update(state='BLOCKED',error=repr(exc))
+            (out/'report.json').write_text(json.dumps(r,indent=2,ensure_ascii=False))
+            print('===== DATA LAB 07.4.3 RESULTS ====='); print(json.dumps({k:v for k,v in r.items() if k not in ('events','fedRecords')},indent=2)); print('NEWS LOCK: NOT READY')
+            if r['state']=='BLOCKED': raise SystemExit(1)
+
+        class Tests(unittest.TestCase):
+            def setUp(self):
+                self.html='<h4>December 2026</h4><h4>FOMC Meetings</h4><p>2:00 p.m.</p><p>FOMC Minutes</p><p>Meeting of December 8-9</p><p>30</p><p>2:30 p.m.</p><p>FOMC Press Conference</p><p>9</p><p>2:00 p.m.</p><p>FOMC Meeting</p><p>Two-day meeting</p><p>9</p><h4>Statistical Releases</h4>'
+                self.rs=monthly(self.html,2026,12); self.meet=[('2026-12-08','2026-12-09')]
+                self.e=dict(code='FOMC_DECISION',date='2026-12-09',currency='USD',scheduledUtc='2026-12-09T19:00:00+00:00',scheduledPrague='2026-12-09T20:00:00+01:00')
+            def test_month(self): self.assertEqual(len(self.rs),3)
+            def test_match(self): self.assertEqual(assess(self.e,self.rs,self.meet,True)[0],'VERIFIED')
+            def test_stale(self): self.assertEqual(assess(self.e,self.rs,self.meet,False)[1],'STALE_SNAPSHOT')
+            def test_wrong_time(self): self.assertEqual(assess(dict(self.e,scheduledUtc='2026-12-09T18:00:00+00:00',scheduledPrague='2026-12-09T19:00:00+01:00'),self.rs,self.meet,True)[0],'UNTRUSTED')
+            def test_wrong_zone(self): self.assertEqual(assess(dict(self.e,scheduledPrague='2026-12-09T19:00:00+00:00'),self.rs,self.meet,True)[0],'UNTRUSTED')
+            def test_no_annual(self): self.assertEqual(assess(self.e,self.rs,[],True)[0],'PRELIMINARY')
+            def test_conflict(self): self.assertEqual(assess(self.e,self.rs+[dict(self.rs[-1],utc='2026-12-09T20:00:00+00:00')],self.meet,True)[0],'UNTRUSTED')
+            def test_missing(self): self.assertEqual(assess(self.e,[],self.meet,True)[0],'PRELIMINARY')
+            def test_minutes(self): self.assertEqual(assess(dict(self.e,code='FOMC_MINUTES',date='2026-12-30',scheduledUtc='2026-12-30T19:00:00+00:00',scheduledPrague='2026-12-30T20:00:00+01:00'),self.rs,self.meet,True)[0],'VERIFIED')
+            def test_annual(self):
+                h='<h4>2026 FOMC Meetings</h4>'+''.join(f'<p>{m}</p><p>8-9*</p>' for m in ['January','March','April','June','July','September','October','December'])+'<h4>2027 FOMC Meetings</h4><p>January</p><p>1-2</p>'
+                self.assertEqual(len(annual(h,2026)),8)
+            def test_partial_annual(self):
+                with self.assertRaises(ValueError): annual('<h4>2026 FOMC Meetings</h4><p>January</p><p>8-9</p>',2026)
+            def test_wrong_month(self):
+                with self.assertRaises(ValueError): monthly(self.html,2026,11)
+            def test_dst(self):
+                h=self.html.replace('December 2026','July 2026'); rs=monthly(h,2026,7); self.assertEqual(rs[-1]['utc'],'2026-07-09T18:00:00+00:00')
+        if __name__=='__main__':
+            import sys
+            if '--test' in sys.argv: unittest.main(argv=[sys.argv[0]])
+            else: main()
+        PYTHON
+        python /tmp/engine743.py --test
+    - name: Run FED independent verification
+      env:
+        ARTIFACT_ID: ${{ steps.restore.outputs.artifact_id }}
+      run: python /tmp/engine743.py
+    - name: Build EIA engine and run internal tests
+      shell: bash
+      run: |
+        cat > /tmp/engine744.py <<'PYTHON'
+        import json, hashlib, os, re, unittest
+        from pathlib import Path
+        from datetime import datetime, date, timedelta, timezone
+        from zoneinfo import ZoneInfo
+        from bs4 import BeautifulSoup
+        import engine742 as base
+        ET=ZoneInfo('America/New_York')
+        SCHEDULE=base.URLS['EIA']
+        GENERAL='https://www.eia.gov/reports/upcoming.php'
+
+        def parse_schedule(html):
+            soup=BeautifulSoup(html,'html.parser')
+            text=' '.join(soup.stripped_strings)
+            if not re.search(r'standard release time.*?10:30\s*a\.?m\.?\s+eastern time on Wednesday.*?following exceptions',text,re.I):
+                raise ValueError('standard schedule not recognized')
+            tables=[]
+            for table in soup.find_all('table'):
+                rows=base.rows(str(table))
+                if any(len(r)>=5 and 'week ending' in r[0].lower() and 'alternate release date' in r[1].lower() and 'release time' in r[3].lower() for r in rows): tables.append(rows)
+            if len(tables)!=1: raise ValueError('exception table missing or ambiguous')
+            exceptions={}
+            for r in tables[0]:
+                if len(r)<5: raise ValueError('incomplete exception row')
+                if 'week ending' in r[0].lower(): continue
+                week=base.parse_date(r[0]); day=base.parse_date(r[1]); t=base.clock(r[3])
+                if week.weekday()!=4 or day.strftime('%A').lower()!=r[2].lower() or not 1<=(day-week).days<=10 or week in exceptions: raise ValueError('invalid exception row')
+                exceptions[week]=(day,t,r)
+            if not exceptions: raise ValueError('empty exception table')
+            return exceptions
+
+        def general_rule(html):
+            text=' '.join(BeautifulSoup(html,'html.parser').stripped_strings)
+            return bool(re.search(r'Weekly Petroleum Status Report\s+Wednesday at 10:30\s*a\.?m\.?',text,re.I))
+
+        def assess(e, exceptions, corroborated, fresh):
+            _,code,d,t=base.event_fields(e)
+            if code!='EIA_WPSR': raise ValueError('wrong event type')
+            result={'status':'PRELIMINARY','reason':'EIA_SCHEDULE_UNAVAILABLE','officialScheduleMatch':False}
+            if exceptions is None: return result
+            # Identify the preceding reporting Friday; do not infer a shifted release across weeks.
+            week=d-timedelta(days=(d.weekday()-4)%7 or 7)
+            exception=exceptions.get(week)
+            if exception: expected,clock,evidence=exception
+            else: expected=week+timedelta(days=5); clock=base.clock('10:30 AM'); evidence=['published standard rule']
+            utc=datetime.combine(expected,clock,ET).astimezone(timezone.utc)
+            result.update(expectedDate=str(expected),expectedUtc=utc.isoformat(),evidence=evidence,corroboratingGeneralRule=corroborated,exception=bool(exception))
+            if expected!=d or (t is not None and t!=utc):
+                result.update(status='UNTRUSTED',reason='EIA_OFFICIAL_SCHEDULE_CONFLICT'); return result
+            if t is None: result['reason']='DATE_MATCH_TIME_UNVERIFIED'; return result
+            if not fresh: result['reason']='STALE_SNAPSHOT'; return result
+            result['officialScheduleMatch']=True
+            result['reason']='EIA_EXPLICIT_EXCEPTION_SAME_PUBLISHER' if exception else ('EIA_STANDARD_RULE_CORROBORATED_SAME_PUBLISHER' if corroborated else 'EIA_STANDARD_RULE_ONLY')
+            return result
+
+        def main():
+            out=Path('verification-744'); out.mkdir(exist_ok=True)
+            r=dict(lab='07.4.4',mode='DIAGNOSTIC_ONLY',calendarVerified=False,newsLockReady=False,sourceChecks=[])
+            try:
+                p=Path('input-741/calendar-snapshot.json'); s=json.loads(p.read_bytes()); prev=json.loads(Path('verification-743/report.json').read_bytes())
+                if prev['state']!='DIAGNOSTIC_COMPLETE' or prev['calendarVerified'] is not False or prev['newsLockReady'] is not False: raise ValueError('unsafe baseline')
+                if prev['snapshot']['sha256']!=hashlib.sha256(p.read_bytes()).hexdigest() or str(prev['snapshot']['artifactId'])!=os.environ['ARTIFACT_ID'] or [x['event'] for x in prev['events']]!=s['events']: raise ValueError('baseline mismatch')
+                def collect(url,parser):
+                    try:
+                        h,digest=base.fetch(url); value=parser(h)
+                        if value is False: raise ValueError('rule not recognized')
+                        r['sourceChecks'].append(dict(url=url,state='PARSED',sha256=digest)); return value
+                    except Exception as exc: r['sourceChecks'].append(dict(url=url,state='FAILED',error=str(exc))); return None
+                exceptions=collect(SCHEDULE,parse_schedule); general=collect(GENERAL,general_rule) is True
+                age=(datetime.now(timezone.utc)-datetime.fromisoformat(s['generatedAt'])).total_seconds(); fresh=0<=age<=1800
+                r['snapshot']=dict(prev['snapshot'],ageSeconds=round(age,2),fresh=fresh)
+                r['annualMeetingsStatus']=prev['annualMeetingsStatus']; r['events']=[]
+                for old in prev['events']:
+                    new=dict(old)
+                    if old['event']['code']=='EIA_WPSR' and old['status']!='UNTRUSTED':
+                        detail=assess(old['event'],exceptions,general,fresh); new.update(detail)
+                    if not fresh and new['status']=='VERIFIED': new.update(status='PRELIMINARY',reason='STALE_SNAPSHOT')
+                    r['events'].append(new)
+                r['eventSummary']=[dict(code=x['event']['code'],date=x['event']['date'],status=x['status'],reason=x['reason']) for x in r['events']]
+                r['eiaDetails']=[{k:v for k,v in x.items() if k!='event' and k!='primaryCandidates'} | {'date':x['event']['date']} for x in r['events'] if x['event']['code']=='EIA_WPSR']
+                r['officialScheduleMatches']=sum(x.get('officialScheduleMatch',False) for x in r['events']); r['counts']={k:sum(x['status']==k for x in r['events']) for k in ('VERIFIED','PRELIMINARY','UNTRUSTED')}; r['state']='DIAGNOSTIC_COMPLETE'
+            except Exception as exc: r.update(state='BLOCKED',error=repr(exc))
+            (out/'report.json').write_text(json.dumps(r,indent=2,ensure_ascii=False)); print('===== DATA LAB 07.4.4 RESULTS ====='); print(json.dumps({k:v for k,v in r.items() if k!='events'},indent=2)); print('NEWS LOCK: NOT READY')
+            if r['state']=='BLOCKED': raise SystemExit(1)
+
+        class Tests(unittest.TestCase):
+            def setUp(self):
+                self.h='<p>The standard release time and day of the week will be at 10:30 a.m. eastern time on Wednesday with the following exceptions.</p><table><tr><th>Data for the week ending</th><th>Alternate release date</th><th>Release day</th><th>Release time</th><th>Holiday</th></tr><tr><td>January 16, 2026</td><td>January 22, 2026</td><td>Thursday</td><td>12:00 p.m.</td><td>Holiday</td></tr></table>'
+                self.ex=parse_schedule(self.h); self.e=dict(code='EIA_WPSR',titleCs='Zásoby ropy',currency='USD',date='2026-01-21',scheduledUtc='2026-01-21T15:30:00+00:00',scheduledPrague='2026-01-21T16:30:00+01:00')
+                self.normal=dict(self.e,date='2026-01-28',scheduledUtc='2026-01-28T15:30:00+00:00',scheduledPrague='2026-01-28T16:30:00+01:00')
+            def test_exception(self): self.assertEqual(len(self.ex),1)
+            def test_shift_conflict(self): self.assertEqual(assess(self.e,self.ex,True,True)['status'],'UNTRUSTED')
+            def test_shift_match(self):
+                e=dict(self.e,date='2026-01-22',scheduledUtc='2026-01-22T17:00:00+00:00',scheduledPrague='2026-01-22T18:00:00+01:00'); self.assertTrue(assess(e,self.ex,True,True)['officialScheduleMatch'])
+            def test_normal(self): self.assertTrue(assess(self.normal,self.ex,True,True)['officialScheduleMatch'])
+            def test_no_promotion(self): self.assertEqual(assess(self.normal,self.ex,True,True)['status'],'PRELIMINARY')
+            def test_stale(self): self.assertFalse(assess(self.normal,self.ex,True,False)['officialScheduleMatch'])
+            def test_missing(self): self.assertFalse(assess(self.normal,None,True,True)['officialScheduleMatch'])
+            def test_general(self): self.assertTrue(general_rule('<p>Weekly Petroleum Status Report</p><p>Wednesday at 10:30 a.m. (schedule)</p>'))
+            def test_bad_weekday(self):
+                with self.assertRaises(ValueError): parse_schedule(self.h.replace('Thursday','Friday'))
+            def test_bad_table(self):
+                with self.assertRaises(ValueError): parse_schedule(self.h.replace('Release time','Other'))
+        if __name__=='__main__':
+            import sys
+            if '--test' in sys.argv: unittest.main(argv=[sys.argv[0]])
+            else: main()
+        PYTHON
+        python /tmp/engine744.py --test
+    - name: Run EIA calendar verification
+      env:
+        ARTIFACT_ID: ${{ steps.restore.outputs.artifact_id }}
+      run: python /tmp/engine744.py
+    - name: Upload EIA diagnostic reports
+      if: ${{ always() }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: trading-pro-calendar-verification-744
+        path: |-
+          verification-744/
+          verification-743/
+          verification-742/
+        if-no-files-found: warn
+        retention-days: 30
+    - name: Safety status
+      if: ${{ always() }}
+      run: |
+        echo 'NEWS LOCK: NOT READY'
