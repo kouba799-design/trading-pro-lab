@@ -1,0 +1,280 @@
+name: DATA LAB 07.4.5 - FED Annual Comparison
+'on':
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install parser
+        run: python -m pip install beautifulsoup4==4.13.4
+      - name: Build annual engine and run internal tests
+        shell: bash
+        run: |
+          cat > /tmp/engine745.py <<'PYTHON'
+          import json, hashlib, re, os, sys, unittest, zipfile, io, subprocess, calendar
+          from datetime import date, datetime, timezone
+          from pathlib import Path
+          from urllib.request import Request, build_opener, HTTPRedirectHandler
+          from bs4 import BeautifulSoup
+
+          URL = 'https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm'
+          NAME = 'trading-pro-calendar-snapshot-741'
+          WORKFLOW = '.github/workflows/data-lab-07-4-1.yml'
+          YEARS = (2026, 2027)  # diagnostic scope, not permanent production policy
+          TYPES = {'FOMC_MEETING_DATE', 'FOMC_STRATEGY'}
+          MAX_AGE = 1800
+          MONTHS = {k.lower(): i for i in range(1,13) for k in (calendar.month_name[i], calendar.month_abbr[i])}
+          STRATEGY = 'Monetary Policy Strategy Meeting'
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  raise ValueError('Unexpected redirect from official calendar')
+
+          def sha(raw): return hashlib.sha256(raw).hexdigest()
+
+          def iso(value):
+              if not isinstance(value,str): raise ValueError('Missing date')
+              d=date.fromisoformat(value)
+              if d.isoformat()!=value: raise ValueError('Noncanonical date')
+              return d
+
+          def row(code,a,b):
+              if code not in TYPES or not 1 <= (b-a).days <= 2:
+                  raise ValueError('Invalid meeting kind or date range')
+              return (code,a.isoformat(),b.isoformat())
+
+          def checked(rows):
+              if len(set(rows))!=len(rows): raise ValueError('Duplicate annual record')
+              ordered=sorted(rows,key=lambda x:(x[1],x[2],x[0]))
+              for a,b in zip(ordered,ordered[1:]):
+                  if a[2]>=b[1]: raise ValueError('Overlapping or conflicting annual records')
+              return ordered
+
+          def snapshot_rows(data):
+              if data.get('lab')!='07.3' or data.get('mode')!='DIAGNOSTIC_ONLY': raise ValueError('Unexpected snapshot schema')
+              if data.get('calendarVerified') is not False or data.get('newsLockReady') is not False: raise ValueError('Unsafe snapshot flags')
+              if data.get('missingCategories')!=[] or data.get('mergeIssues')!=[]: raise ValueError('Incomplete snapshot')
+              if not isinstance(data.get('events'),list) or not data['events']: raise ValueError('Missing events')
+              items=data.get('annualMeetings')
+              if not isinstance(items,list) or not items: raise ValueError('Missing annualMeetings')
+              result=[]
+              for x in items:
+                  if x.get('source')!='FED_ANNUAL' or x.get('verified') is not False or x.get('newsLockReady') is not False or x.get('status')!='TENTATIVE': raise ValueError('Unexpected annual source or flags')
+                  if any(k not in x or x[k] is not None for k in ('scheduledUtc','scheduledPrague','lockPreviewStart','lockPreviewEnd')): raise ValueError('Unexpected annual time or lock')
+                  a,b=iso(x.get('meetingStart')),iso(x.get('date'))
+                  for alias in ('endDate','dateEnd','meetingEnd','end'):
+                      if alias in x and iso(x[alias])!=b: raise ValueError('Conflicting end date aliases')
+                  r=row(x.get('code'),a,b)
+                  if b.year in YEARS: result.append(r)
+              return checked(result)
+
+          def official_rows(html):
+              soup=BeautifulSoup(html,'html.parser')
+              for t in soup(['script','style','noscript']): t.decompose()
+              tokens=[' '.join(t.split()) for t in soup.stripped_strings if t.strip()]
+              result=[]
+              for year in YEARS:
+                  title=f'{year} FOMC Meetings'
+                  if tokens.count(title)!=1: raise ValueError(f'Annual heading missing or ambiguous: {year}')
+                  section=[]
+                  for t in tokens[tokens.index(title)+1:]:
+                      if re.fullmatch(r'\d{4} FOMC Meetings',t) or t.startswith(('Note:','Last Update:','Back to Top','* Meeting associated')): break
+                      section.append(t)
+                  positions=[i for i,t in enumerate(section) if all(m.lower() in MONTHS for m in t.split('/')) and len(t.split('/'))<=2]
+                  if not positions: raise ValueError(f'No annual rows: {year}')
+                  for j,i in enumerate(positions):
+                      tail=section[i+1:positions[j+1] if j+1<len(positions) else len(section)]
+                      if not tail: raise ValueError('Missing meeting date')
+                      raw=tail[0].replace('–','-').replace('—','-').strip()
+                      inline=raw.endswith(' '+STRATEGY)
+                      if inline: raw=raw[:-len(STRATEGY)].strip()
+                      m=re.fullmatch(r'(\d{1,2})\s*-\s*(\d{1,2})\s*\*?',raw)
+                      if not m: raise ValueError(f'Unrecognized annual date: {raw[:80]}')
+                      ms=section[i].split('/'); first,last=MONTHS[ms[0].lower()],MONTHS[ms[-1].lower()]
+                      a=date(year-1 if first>last else year,first,int(m[1])); b=date(year,last,int(m[2]))
+                      # Exact strategy label only, not a link to the long-run strategy statement.
+                      label=inline or STRATEGY in tail[1:]
+                      if not label and any('strategy meeting' in v.lower() for v in tail[1:]): raise ValueError('Ambiguous strategy meeting label')
+                      result.append(row('FOMC_STRATEGY' if label else 'FOMC_MEETING_DATE',a,b))
+              return checked(result)
+
+          def as_record(r): return dict(code=r[0],meetingStart=r[1],date=r[2])
+
+          def compare(old,new):
+              old,new=checked(old),checked(new)
+              a,b=set(old),set(new)
+              missing=sorted(a-b); added=sorted(b-a)
+              # No stable event IDs: only uniquely overlapping dates can be suggested as changes.
+              def overlap(x,y): return max(x[1],y[1])<=min(x[2],y[2])
+              candidates=[]
+              for x in missing:
+                  ys=[y for y in added if overlap(x,y)]
+                  if len(ys)==1 and sum(overlap(z,ys[0]) for z in missing)==1:
+                      y=ys[0]; candidates.append(dict(before=as_record(x),after=as_record(y),kind='POSSIBLE_TYPE_CHANGE' if x[1:]==y[1:] else 'POSSIBLE_DATE_CHANGE'))
+              by_year={}
+              for year in YEARS:
+                  yy=str(year); aa=[x for x in old if x[2][:4]==yy]; bb=[x for x in new if x[2][:4]==yy]
+                  by_year[yy]=dict(snapshot=len(aa),official=len(bb),matched=len(set(aa)&set(bb)),expected=8,expectedCountMatch=len(aa)==len(bb)==8)
+              return dict(byYear=by_year,matched=len(a&b),missingNotCancelled=[as_record(x) for x in missing],added=[as_record(x) for x in added],possibleChanges=candidates,datesAndTypesMatch=a==b,expectedCountsMatch=all(x['expectedCountMatch'] for x in by_year.values()))
+
+          def age_seconds(data,clock):
+              t=datetime.fromisoformat(data['generatedAt'])
+              if t.utcoffset() is None: raise ValueError('Naive snapshot time')
+              return (clock-t).total_seconds()
+
+          def gh(*args): return subprocess.check_output(['gh','api',*args],timeout=60)
+
+          def restore():
+              repo=os.environ['GITHUB_REPOSITORY']
+              raw=gh('--paginate','--slurp',f'repos/{repo}/actions/artifacts?name={NAME}&per_page=100')
+              artifacts=[a for p in json.loads(raw) for a in p['artifacts'] if a['name']==NAME and a['expired'] is False and a.get('workflow_run',{}).get('head_branch')=='main']
+              if not artifacts: raise ValueError('No unexpired main snapshot')
+              a=max(artifacts,key=lambda x:(x['created_at'],x['id']))
+              rid=a['workflow_run']['id']; run=json.loads(gh(f'repos/{repo}/actions/runs/{rid}'))
+              if run.get('path')!=WORKFLOW or run.get('head_branch')!='main' or run.get('conclusion')!='success': raise ValueError('Unexpected snapshot producer or run status')
+              if not 0<a.get('size_in_bytes',0)<=10_000_000: raise ValueError('Invalid artifact size')
+              raw=gh(f'repos/{repo}/actions/artifacts/{a["id"]}/zip')
+              if len(raw)>10_000_000: raise ValueError('Artifact too large')
+              digest=a.get('digest')
+              if digest and digest!='sha256:'+sha(raw): raise ValueError('Artifact digest mismatch')
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  if z.namelist()!=['calendar-snapshot.json']: raise ValueError('Unexpected archive members')
+                  info=z.getinfo('calendar-snapshot.json')
+                  if info.file_size>10_000_000: raise ValueError('Snapshot too large')
+                  payload=z.read(info)
+              return payload,dict(artifactId=a['id'],producerRunId=rid,producerHeadSha=run.get('head_sha'),archiveSha256=sha(raw),artifactDigestChecked=bool(digest))
+
+          def fetch():
+              req=Request(URL,headers={'User-Agent':'TradingProCalendarDiagnostic/0.745','Accept':'text/html'})
+              with build_opener(NoRedirect()).open(req,timeout=25) as f:
+                  if f.geturl()!=URL or f.status!=200: raise ValueError('Unexpected official response')
+                  raw=f.read(4_000_001)
+              if len(raw)>4_000_000: raise ValueError('Official response too large')
+              return raw
+
+          def evaluate(payload,html,clock):
+              data=json.loads(payload); old=snapshot_rows(data)
+              age=age_seconds(data,clock); fresh=0<=age<=MAX_AGE
+              new=official_rows(html.decode('utf-8')); c=compare(old,new)
+              status='HISTORICAL_ONLY' if not fresh else 'COVERAGE_REVIEW_REQUIRED' if not c['expectedCountsMatch'] else 'DATES_AND_TYPES_MATCH' if c['datesAndTypesMatch'] else 'DATE_OR_TYPE_CONFLICT'
+              return dict(snapshot=dict(sha256=sha(payload),generatedAt=data['generatedAt'],ageSeconds=round(age,2),fresh=fresh),source=dict(url=URL,sha256=sha(html),state='PARSED_SINGLE_PAYLOAD'),comparison=c,annualMeetingsStatus=status)
+
+          def main():
+              report=dict(lab='07.4.5',mode='DIAGNOSTIC_ONLY',calendarVerified=False,newsLockReady=False,verificationScope='SAME_PUBLISHER_ANNUAL_DATE_AND_TYPE_COMPARISON_ONLY',years=list(YEARS))
+              try:
+                  payload,meta=restore(); raw=fetch()
+                  report.update(evaluate(payload,raw,datetime.now(timezone.utc))); report['snapshot'].update(meta)
+                  report['state']='DIAGNOSTIC_COMPLETE'
+              except Exception as e: report.update(state='BLOCKED',error=str(e))
+              p=Path('verification-745');p.mkdir(exist_ok=True)
+              (p/'report.json').write_text(json.dumps(report,indent=2,ensure_ascii=False),encoding='utf-8')
+              print('===== DATA LAB 07.4.5 RESULTS =====');print(json.dumps(report,indent=2,ensure_ascii=False));print('NEWS LOCK: NOT READY')
+              if report['state']=='BLOCKED' or report.get('annualMeetingsStatus')=='HISTORICAL_ONLY': raise SystemExit(1)
+
+          # Synthetic fixtures, independent of clock and network.
+          def fixture_html():
+              sections=[]
+              for year in YEARS:
+                  sections.append(f'<h4>{year} FOMC Meetings</h4>')
+                  for month in range(1,9):
+                      label=STRATEGY if year==2027 and month==8 else ''
+                      sections.append(f'<p>{calendar.month_name[month]}</p><p>10-11*</p><p>{label}</p>')
+              return ''.join(sections)
+
+          def fixture_snapshot():
+              items=[]
+              for year in YEARS:
+                  for month in range(1,9):
+                      items.append(dict(code='FOMC_STRATEGY' if year==2027 and month==8 else 'FOMC_MEETING_DATE',meetingStart=date(year,month,10).isoformat(),date=date(year,month,11).isoformat(),source='FED_ANNUAL',status='TENTATIVE',verified=False,newsLockReady=False,scheduledUtc=None,scheduledPrague=None,lockPreviewStart=None,lockPreviewEnd=None))
+              return dict(lab='07.3',mode='DIAGNOSTIC_ONLY',calendarVerified=False,newsLockReady=False,missingCategories=[],mergeIssues=[],events=[{}],annualMeetings=items,generatedAt='2026-12-07T10:00:00+00:00')
+
+          class Tests(unittest.TestCase):
+              def setUp(self): self.s=fixture_snapshot(); self.h=fixture_html(); self.old=snapshot_rows(self.s);self.new=official_rows(self.h)
+              def test_schema_date(self): self.assertEqual(len(self.old),16)
+              def test_two_years(self): self.assertEqual(compare(self.old,self.new)['byYear']['2027']['matched'],8)
+              def test_strategy(self): self.assertEqual(sum(r[0]=='FOMC_STRATEGY' for r in self.new),1)
+              def test_match(self): self.assertTrue(compare(self.old,self.new)['datesAndTypesMatch'])
+              def test_missing(self): self.assertEqual(len(compare(self.old,self.new[:-1])['missingNotCancelled']),1)
+              def test_added(self): self.assertEqual(len(compare(self.old[:-1],self.new)['added']),1)
+              def test_changed(self): self.assertEqual(compare(self.old,self.new[:-1]+[('FOMC_STRATEGY','2027-08-11','2027-08-12')])['possibleChanges'][0]['kind'],'POSSIBLE_DATE_CHANGE')
+              def test_no_assumed_identity(self): self.assertFalse(compare(self.old,self.new[:-1]+[('FOMC_STRATEGY','2027-08-20','2027-08-21')])['possibleChanges'])
+              def test_type_change(self): self.assertEqual(compare(self.old,self.new[:-1]+[('FOMC_MEETING_DATE',*self.new[-1][1:])])['possibleChanges'][0]['kind'],'POSSIBLE_TYPE_CHANGE')
+              def test_duplicate(self):
+                  with self.assertRaises(ValueError): checked(self.old+[self.old[0]])
+              def test_overlap(self):
+                  with self.assertRaises(ValueError): checked(self.old+[('FOMC_STRATEGY',*self.old[0][1:])])
+              def test_missing_heading(self):
+                  with self.assertRaises(ValueError): official_rows(self.h.replace('2027 FOMC Meetings','Other'))
+              def test_partial(self): self.assertFalse(compare(self.old,self.new[:-1])['expectedCountsMatch'])
+              def test_bad_date(self):
+                  with self.assertRaises(ValueError): official_rows(self.h.replace('10-11*','31-32*',1))
+              def test_bad_alias(self):
+                  self.s['annualMeetings'][0]['endDate']='2026-01-12'
+                  with self.assertRaises(ValueError): snapshot_rows(self.s)
+              def test_unsafe_flags(self):
+                  self.s['newsLockReady']=True
+                  with self.assertRaises(ValueError): snapshot_rows(self.s)
+              def test_missing_annual(self):
+                  del self.s['annualMeetings']
+                  with self.assertRaises(ValueError): snapshot_rows(self.s)
+              def test_stale(self): self.assertEqual(evaluate(json.dumps(self.s).encode(),self.h.encode(),datetime(2026,12,7,10,31,tzinfo=timezone.utc))['annualMeetingsStatus'],'HISTORICAL_ONLY')
+              def test_fresh(self): self.assertEqual(evaluate(json.dumps(self.s).encode(),self.h.encode(),datetime(2026,12,7,10,30,tzinfo=timezone.utc))['annualMeetingsStatus'],'DATES_AND_TYPES_MATCH')
+              def test_future(self): self.assertEqual(evaluate(json.dumps(self.s).encode(),self.h.encode(),datetime(2026,12,7,9,59,tzinfo=timezone.utc))['annualMeetingsStatus'],'HISTORICAL_ONLY')
+              def test_strategy_statement_not_label(self): self.assertEqual(official_rows(self.h.replace('10-11*','10-11*</p><p>Statement on Longer-Run Goals and Monetary Policy Strategy',1)),self.new)
+              def test_missing_time(self):
+                  self.s['annualMeetings'][0]['scheduledUtc']='2026-01-11T19:00:00+00:00'
+                  with self.assertRaises(ValueError): snapshot_rows(self.s)
+              def test_cross_month(self): self.assertEqual(official_rows(self.h.replace('<p>January</p><p>10-11*</p>','<p>Jan/Feb</p><p>31-1*</p>',1))[0][1:],('2026-01-31','2026-02-01'))
+
+              def restore_fixture(self, bad_digest=False, bad_path=False):
+                  from unittest.mock import patch
+                  b=io.BytesIO()
+                  with zipfile.ZipFile(b,'w') as z: z.writestr('calendar-snapshot.json',json.dumps(self.s))
+                  raw=b.getvalue()
+                  art=dict(id=5,name=NAME,expired=False,created_at='2026-12-07T10:00:00Z',size_in_bytes=len(raw),digest='sha256:'+('0'*64 if bad_digest else sha(raw)),workflow_run=dict(id=1,head_branch='main'))
+                  run=dict(path='wrong.yml' if bad_path else WORKFLOW,head_branch='main',conclusion='success',head_sha='fixture')
+                  with patch.dict(os.environ,{'GITHUB_REPOSITORY':'fixture/repo'}),patch(__name__+'.gh',side_effect=[json.dumps([{'artifacts':[art]}]).encode(),json.dumps(run).encode(),raw]):
+                      return restore()
+              def test_restore_fixture(self):
+                  raw,meta=self.restore_fixture(); self.assertEqual(json.loads(raw),self.s);self.assertTrue(meta['artifactDigestChecked'])
+              def test_restore_digest(self):
+                  with self.assertRaisesRegex(ValueError,'digest mismatch'): self.restore_fixture(bad_digest=True)
+              def test_restore_producer(self):
+                  with self.assertRaisesRegex(ValueError,'producer'): self.restore_fixture(bad_path=True)
+
+          if __name__=='__main__':
+              if '--test' in sys.argv: unittest.main(argv=[sys.argv[0]],verbosity=2)
+              else: main()
+          PYTHON
+          python /tmp/engine745.py --test
+      - name: Run FED annual comparison
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python /tmp/engine745.py
+      - name: Validate diagnostic safety flags
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          python - <<'SAFETY'
+          import json
+          from pathlib import Path
+          r=json.loads(Path('verification-745/report.json').read_text())
+          if r.get('lab')!='07.4.5' or r.get('mode')!='DIAGNOSTIC_ONLY' or r.get('calendarVerified') is not False or r.get('newsLockReady') is not False:
+              raise SystemExit('Unsafe or missing diagnostic flags')
+          print('REPORT SAFETY FLAGS: PASS; NEWS LOCK: NOT READY')
+          SAFETY
+      - name: Save annual comparison report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: trading-pro-fed-annual-comparison-745
+          path: verification-745/report.json
+          if-no-files-found: error
+          retention-days: 30
