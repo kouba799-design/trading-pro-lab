@@ -1,0 +1,28 @@
+name: Trading Journal Foundation Tests
+
+on:
+  push:
+    branches:
+      - dev/trading-journal
+    paths:
+      - 'journal/**'
+      - '.github/workflows/trading-journal-foundation.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  schema-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout development commit
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+      - name: Run foundation schema tests
+        run: node --test journal/schema.test.mjs
